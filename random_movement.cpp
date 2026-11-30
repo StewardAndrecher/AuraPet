@@ -6,6 +6,7 @@
 #include <QScreen>
 #include <QWidget>
 
+#include <cmath>
 #include <utility>
 
 namespace {
@@ -60,6 +61,13 @@ void RandomMovement::finishSpaceTransit(const QPoint& landedPos, double idlePaus
     postpone();
 }
 
+void RandomMovement::pauseBriefly(double seconds)
+{
+    if (window_.isVisible() && !rules_.hasDestination()) {
+        rules_.resumeAt(window_.pos(), qBound(0.3, seconds, 3.0));
+    }
+}
+
 QPointF RandomMovement::landingPoint(const QPointF& requested) const
 {
     const QPointF half(window_.width() / 2.0, window_.height() / 2.0);
@@ -73,13 +81,22 @@ QPointF RandomMovement::landingPoint(const QPointF& requested) const
                    qBound(bounds.top(), double(target.y()), bounds.bottom())) + half;
 }
 
-void RandomMovement::moveTo(const QPointF& landing)
+void RandomMovement::moveTo(const QPointF& landing, double speedScale, bool allowOffscreen)
 {
     targeting_ = false;
+    directedSpeedScale_ = qBound(0.5, speedScale, 4.0);
     if (window_.isVisible() && !window_.isMinimized()) {
         const QPointF half(window_.width() / 2.0, window_.height() / 2.0);
-        rules_.setDestination(window_.pos(), landingPoint(landing) - half);
+        const QPointF targetTopLeft = allowOffscreen ? (landing - half) : (landingPoint(landing) - half);
+        rules_.setDestination(window_.pos(), targetTopLeft, directedSpeedScale_, allowOffscreen);
     }
+    postpone();
+}
+
+void RandomMovement::cancelDestination()
+{
+    directedSpeedScale_ = 1.0;
+    rules_.cancelDestination();
     postpone();
 }
 
@@ -105,6 +122,11 @@ void RandomMovement::setKibble(Kibble kibble)
 void RandomMovement::setRhythm(EffectiveRhythm rhythm)
 {
     rules_.setRhythm(rhythm);
+}
+
+void RandomMovement::setTuning(const BehaviorTuning& tuning)
+{
+    rules_.setTuning(tuning);
 }
 
 void RandomMovement::setAnchor(const QPoint& anchor)
@@ -195,6 +217,7 @@ void RandomMovement::tick()
         onActivity_(rules_.activity());
     }
     if (directed && !rules_.hasDestination()) {
+        directedSpeedScale_ = 1.0;
         postpone();
     } else if (!directed && !roaming && rules_.activity() >= 100) {
         timer_.stop();
@@ -209,13 +232,13 @@ void RandomMovement::advanceMovement(double elapsed, QScreen& screen, bool direc
         workAreaChanged_ = connect(&screen, &QScreen::availableGeometryChanged, this, &RandomMovement::postpone);
         blocked_ = true;
     }
-    // When the main thread wakes after a stall, resume from the visible pet instead of jumping ahead.
     if (!directed && (blocked_ || elapsed > .25)) {
         rules_.resumeAt(window_.pos());
         blocked_ = false;
     }
     const QRect workArea = screen.availableGeometry();
-    MotionSpace space{movementBounds(window_, workArea), window_.size(), std::nullopt};
+    const QRectF bounds = movementBounds(window_, workArea);
+    MotionSpace space{bounds, window_.size(), std::nullopt};
     if (!directed) {
         if (window_.width() > workArea.width() || window_.height() > workArea.height()) {
             rules_.recoverActivity(elapsed);
@@ -227,7 +250,25 @@ void RandomMovement::advanceMovement(double elapsed, QScreen& screen, bool direc
         }
     }
     rules_.advance(elapsed, space);
-    const QPoint position = rules_.position().toPoint();
+
+    QPointF pos = rules_.position();
+    if (!directed && softSeparationHook) {
+        const QPointF half(window_.width() / 2.0, window_.height() / 2.0);
+        const QPointF sep = softSeparationHook(pos + half);
+        if (!sep.isNull()) {
+            pos += sep * qMin(elapsed, 0.05);
+            pos.setX(qBound(bounds.left(), pos.x(), bounds.right()));
+            pos.setY(qBound(bounds.top(), pos.y(), bounds.bottom()));
+        }
+    }
+
+    const QPointF vel = rules_.velocity();
+    const int dir = facingHysteresis_.update(vel.x(), elapsed);
+    if (facingUpdated) {
+        facingUpdated(dir, std::hypot(vel.x(), vel.y()));
+    }
+
+    const QPoint position = pos.toPoint();
     if (position != window_.pos()) {
         window_.move(position);
     }

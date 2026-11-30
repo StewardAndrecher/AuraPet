@@ -3,13 +3,16 @@
 #include "speech_bubble.h"
 #include "speech_playback.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QCursor>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QLinearGradient>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QScreen>
@@ -18,6 +21,7 @@
 #include <QToolTip>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <cmath>
 #include <utility>
 
 namespace {
@@ -26,6 +30,8 @@ constexpr int gap = 8;
 constexpr int inputHorizontalPadding = 8;
 constexpr int inputVerticalPadding = 5;
 constexpr int documentMargin = 2;
+constexpr int stopButtonSize = 20;
+constexpr int stopButtonSpacing = 4;
 
 QRect desktopArea(const QWidget& pet)
 {
@@ -40,7 +46,33 @@ QPoint boundedPanel(const QRect& area, const QSize& size, int centerX, int prefe
 
 class ComposerSurface : public QWidget {
 public:
-    explicit ComposerSurface(QWidget* parent) : QWidget(parent) {}
+    explicit ComposerSurface(QWidget* parent) : QWidget(parent)
+    {
+        pulseTimer_.setInterval(33);
+        connect(&pulseTimer_, &QTimer::timeout, this, [this] {
+            pulsePhase_ += 0.11;
+            if (pulsePhase_ > 6.283185307179586) {
+                pulsePhase_ -= 6.283185307179586;
+            }
+            update();
+        });
+    }
+
+    void setWaiting(bool waiting)
+    {
+        if (waiting_ == waiting) {
+            return;
+        }
+        waiting_ = waiting;
+        if (waiting_) {
+            pulsePhase_ = 0.0;
+            pulseTimer_.start();
+        } else {
+            pulseTimer_.stop();
+            pulsePhase_ = 0.0;
+        }
+        update();
+    }
 
 protected:
     void paintEvent(QPaintEvent*) override
@@ -48,18 +80,84 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const auto colors = QApplication::palette();
-        auto border = colors.color(QPalette::Mid);
-        border.setAlpha(140);
-        painter.setPen(border);
+        const bool dark = colors.color(QPalette::Window).lightness() < 128;
+        const QRectF box = QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75);
+
+        painter.setPen(Qt::NoPen);
         painter.setBrush(colors.color(QPalette::Base));
-        painter.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 11, 11);
+        painter.drawRoundedRect(box, 11, 11);
+
+        if (waiting_) {
+            const double wave = 0.5 + 0.5 * std::sin(pulsePhase_);
+            const qreal shift = 0.5 + 0.5 * std::cos(pulsePhase_ * 0.7);
+            QLinearGradient glow(QPointF(box.left() + box.width() * shift * 0.35, box.top()),
+                                 QPointF(box.right() - box.width() * (1.0 - shift) * 0.35, box.bottom()));
+            QColor c1 = dark ? QColor(242, 186, 98) : QColor(214, 146, 46);
+            QColor c2 = dark ? QColor(124, 212, 184) : QColor(78, 172, 148);
+            const int alpha = qRound(115 + 110 * wave);
+            c1.setAlpha(alpha);
+            c2.setAlpha(alpha);
+            glow.setColorAt(0.0, c1);
+            glow.setColorAt(1.0, c2);
+
+            QPen outerGlow(QBrush(glow), 2.2);
+            painter.setPen(outerGlow);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(box.adjusted(0.4, 0.4, -0.4, -0.4), 10.6, 10.6);
+        } else {
+            auto border = colors.color(QPalette::Mid);
+            border.setAlpha(140);
+            painter.setPen(border);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(box, 11, 11);
+        }
+    }
+
+private:
+    QTimer pulseTimer_;
+    double pulsePhase_ = 0.0;
+    bool waiting_ = false;
+};
+
+class StopReplyButton : public QAbstractButton {
+public:
+    explicit StopReplyButton(QWidget* parent) : QAbstractButton(parent)
+    {
+        setFixedSize(stopButtonSize, stopButtonSize);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip(QStringLiteral("停止回复 (Esc)"));
+        setAccessibleName(QStringLiteral("停止回复"));
+        setAttribute(Qt::WA_Hover);
+        setFocusPolicy(Qt::NoFocus);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const bool dark = QApplication::palette().color(QPalette::Window).lightness() < 128;
+        const bool hovered = underMouse();
+        const bool pressed = isDown();
+        QColor bg = dark ? QColor(255, 255, 255, pressed ? 54 : (hovered ? 38 : 22))
+                         : QColor(0, 0, 0, pressed ? 40 : (hovered ? 26 : 14));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(bg);
+        painter.drawEllipse(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5));
+
+        QColor icon = dark ? QColor("#F2D29B") : QColor("#9C6316");
+        painter.setBrush(icon);
+        painter.drawRoundedRect(QRectF(width() / 2.0 - 3.5, height() / 2.0 - 3.5, 7.0, 7.0), 1.6, 1.6);
     }
 };
 }
 
 PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* voice)
     : pet_(pet), chat_(chat), voice_(voice), inputPanel_(new QWidget(&pet, floatingPanel)),
-      input_(new QPlainTextEdit(inputPanel_)), bubble_(new SpeechBubble(&pet))
+      composerSurface_(new ComposerSurface(inputPanel_)),
+      input_(new QPlainTextEdit(composerSurface_)),
+      stopButton_(new StopReplyButton(composerSurface_)),
+      bubble_(new SpeechBubble(&pet))
 {
     pet_.installEventFilter(this);
     input_->installEventFilter(this);
@@ -68,14 +166,13 @@ PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* 
     inputPanel_->setAttribute(Qt::WA_TranslucentBackground);
     inputPanel_->setAttribute(Qt::WA_ShowWithoutActivating);
     inputPanel_->setAttribute(Qt::WA_MacAlwaysShowToolWindow);
-    auto* surface = new ComposerSurface(inputPanel_);
     auto* outer = new QVBoxLayout(inputPanel_);
     outer->setContentsMargins(0, 0, 0, 0);
-    outer->addWidget(surface);
-    auto* contents = new QVBoxLayout(surface);
+    outer->addWidget(composerSurface_);
+    auto* contents = new QHBoxLayout(composerSurface_);
     contents->setContentsMargins(inputHorizontalPadding, inputVerticalPadding,
                                  inputHorizontalPadding, inputVerticalPadding);
-    input_->setParent(surface);
+    contents->setSpacing(stopButtonSpacing);
     input_->setFrameShape(QFrame::NoFrame);
     input_->setStyleSheet(QStringLiteral("QPlainTextEdit { background: transparent; }"));
     input_->document()->setDocumentMargin(documentMargin);
@@ -85,12 +182,36 @@ PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* 
     input_->setPlaceholderText(QStringLiteral("输入消息…"));
     input_->setToolTip(QStringLiteral("回车发送 · Shift＋回车换行"));
     input_->setAccessibleName(QStringLiteral("桌宠聊天输入"));
-    contents->addWidget(input_);
+    contents->addWidget(input_, 1);
+    stopButton_->hide();
+    connect(stopButton_, &QAbstractButton::clicked, this, &PetChatOverlay::stopActiveReply);
+    contents->addWidget(stopButton_, 0, Qt::AlignVCenter);
 
     hideBubble_.setSingleShot(true);
     streamRefresh_.setSingleShot(true);
     streamRefresh_.setInterval(40);
     connect(&streamRefresh_, &QTimer::timeout, this, [this] { showSpeech(pendingSpeech_, true); });
+    thinkingRevealTimer_.setSingleShot(true);
+    thinkingRevealTimer_.setInterval(300);
+    connect(&thinkingRevealTimer_, &QTimer::timeout, this, [this] {
+        if (waitingReply_ && fullSpeech_.isEmpty()) {
+            revealThinkingBubble(false);
+        }
+    });
+    roleCueTimer_.setSingleShot(true);
+    roleCueTimer_.setInterval(1600);
+    connect(&roleCueTimer_, &QTimer::timeout, this, [this] {
+        if (waitingReply_ && roleWaitCueEnabled_ && fullSpeech_.isEmpty()) {
+            revealThinkingBubble(true);
+        }
+    });
+    slowWaitTimer_.setSingleShot(true);
+    slowWaitTimer_.setInterval(5000);
+    connect(&slowWaitTimer_, &QTimer::timeout, this, [this] {
+        if (waitingReply_ && waitStage_ == WaitStage::WaitingModel) {
+            setWaitStage(WaitStage::SlowWait);
+        }
+    });
     pointerClock_.setInterval(160);
     connect(&pointerClock_, &QTimer::timeout, this, &PetChatOverlay::checkPointer);
     const auto watchWorkArea = [this](QScreen* screen) {
@@ -119,14 +240,22 @@ PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* 
     });
     if (voice_) {
         connect(voice_, &SpeechPlayback::captionChanged, this, [this](const QString& text) {
+            if (!text.trimmed().isEmpty()) {
+                clearWaitingFeedback();
+            }
             showSpeech(text, !voice_->textFinished());
+            stopButton_->setVisible(chat_.busy() || voice_->busy());
+            positionPanels();
         });
         connect(voice_, &SpeechPlayback::ended, this, [this] {
+            clearWaitingFeedback();
+            stopButton_->setVisible(chat_.busy());
             if (interaction_.bubbleVisible() && bubble_->isHidden()) {
                 hideSpeech();
             } else {
                 scheduleSpeechHide();
             }
+            positionPanels();
             QTimer::singleShot(0, this, &PetChatOverlay::playQueuedSpeech);
         });
     }
@@ -141,6 +270,9 @@ PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* 
         speechContinuationPrefix_ = false;
         hideSpeech();
         bubble_->beginReply();
+        if (!proactiveSpeech_) {
+            beginWaitingFeedback();
+        }
         if (voice_) {
             if (pet_.isVisible()) {
                 voice_->begin(chat_.roleId());
@@ -151,6 +283,10 @@ PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* 
     });
     connect(&chat_, &ChatSession::replyUpdated, this, [this](const QString& text) {
         if (voice_ && voice_->managesReply()) {
+            if (waitingReply_ && waitStage_ != WaitStage::WaitingVoice) {
+                slowWaitTimer_.stop();
+                setWaitStage(WaitStage::WaitingVoice);
+            }
             voice_->submit(text, false);
             return;
         }
@@ -169,17 +305,28 @@ PetChatOverlay::PetChatOverlay(QWidget& pet, ChatSession& chat, SpeechPlayback* 
         }
         pendingPrompt_.clear();
         if (voice_ && error.isEmpty() && voice_->managesReply() && !text.isEmpty()) {
+            if (waitingReply_ && waitStage_ != WaitStage::WaitingVoice) {
+                slowWaitTimer_.stop();
+                setWaitStage(WaitStage::WaitingVoice);
+            }
             voice_->submit(text, true);
             return;
         }
+        clearWaitingFeedback();
         if (voice_) {
             voice_->reset();
         }
         if (!error.isEmpty() && !proactiveSpeech_) {
             showChatError(error);
         }
-        showSpeech(text, false);
-        scheduleSpeechHide();
+        if (text.trimmed().isEmpty()) {
+            hideSpeech();
+        } else {
+            showSpeech(text, false);
+            scheduleSpeechHide();
+        }
+        stopButton_->setVisible(false);
+        positionPanels();
         updateActivity();
         QTimer::singleShot(0, this, &PetChatOverlay::playQueuedSpeech);
     });
@@ -199,6 +346,7 @@ void PetChatOverlay::reconcilePresentation()
 
     if (next.showInput) {
         input_->setReadOnly(chat_.busy());
+        stopButton_->setVisible(waitingReply_ || chat_.busy() || (voice_ && voice_->busy()));
         positionPanels();
         if (!inputShown_) {
             inputPanel_->show();
@@ -288,6 +436,119 @@ void PetChatOverlay::setActivityMeterEnabled(bool enabled)
     reconcilePresentation();
 }
 
+void PetChatOverlay::setRoleWaitCueEnabled(bool enabled)
+{
+    roleWaitCueEnabled_ = enabled;
+}
+
+void PetChatOverlay::setRoleWaitCueText(const QString& text)
+{
+    const QString trimmed = text.trimmed();
+    roleWaitCueText_ = trimmed.isEmpty() ? QStringLiteral("（略作思索）") : trimmed;
+}
+
+void PetChatOverlay::setSendSoundEnabled(bool enabled)
+{
+    sendSoundEnabled_ = enabled;
+}
+
+void PetChatOverlay::setQuietMode(bool quiet)
+{
+    quietMode_ = quiet;
+}
+
+void PetChatOverlay::beginWaitingFeedback()
+{
+    thinkingRevealTimer_.stop();
+    roleCueTimer_.stop();
+    slowWaitTimer_.stop();
+    const bool wasWaiting = waitingReply_;
+    waitingReply_ = true;
+    static_cast<ComposerSurface*>(composerSurface_)->setWaiting(true);
+    stopButton_->setVisible(true);
+    setWaitStage(WaitStage::WaitingModel);
+    thinkingRevealTimer_.start();
+    if (roleWaitCueEnabled_) {
+        roleCueTimer_.start();
+    }
+    slowWaitTimer_.start();
+    if (!wasWaiting) {
+        emit waitingStateChanged(true);
+    }
+}
+
+void PetChatOverlay::setWaitStage(WaitStage stage)
+{
+    waitStage_ = stage;
+    switch (stage) {
+    case WaitStage::Idle:
+        input_->setPlaceholderText(QStringLiteral("输入消息…"));
+        break;
+    case WaitStage::WaitingModel:
+        input_->setPlaceholderText(QStringLiteral("正在倾听…"));
+        break;
+    case WaitStage::WaitingVoice:
+        input_->setPlaceholderText(QStringLiteral("正在准备开口…"));
+        break;
+    case WaitStage::SlowWait:
+        input_->setPlaceholderText(QStringLiteral("等待响应较慢，按 Esc 可取消"));
+        break;
+    }
+    positionPanels();
+}
+
+void PetChatOverlay::revealThinkingBubble(bool withRoleCue)
+{
+    if (!pet_.isVisible() || !waitingReply_ || !fullSpeech_.isEmpty()) {
+        return;
+    }
+    bubble_->setThinking(true, withRoleCue ? roleWaitCueText_ : QString{});
+    interaction_.speech = OverlayInteraction::Speech::Generating;
+    updateActivity();
+    positionPanels();
+    if (bubble_->isHidden()) {
+        bubble_->show();
+        bubble_->raise();
+    }
+}
+
+void PetChatOverlay::clearWaitingFeedback()
+{
+    thinkingRevealTimer_.stop();
+    roleCueTimer_.stop();
+    slowWaitTimer_.stop();
+    const bool wasWaiting = waitingReply_;
+    waitingReply_ = false;
+    static_cast<ComposerSurface*>(composerSurface_)->setWaiting(false);
+    if (waitStage_ != WaitStage::Idle) {
+        setWaitStage(WaitStage::Idle);
+    }
+    if (bubble_->isThinking()) {
+        bubble_->setThinking(false);
+        if (fullSpeech_.isEmpty()) {
+            bubble_->hide();
+            interaction_.speech = OverlayInteraction::Speech::Hidden;
+        }
+    }
+    if (wasWaiting) {
+        emit waitingStateChanged(false);
+    }
+}
+
+void PetChatOverlay::stopActiveReply()
+{
+    queuedFixedSpeech_.clear();
+    if (chat_.busy()) {
+        chat_.stop();
+    }
+    if (voice_ && voice_->busy()) {
+        voice_->stopReading();
+    }
+    clearWaitingFeedback();
+    stopButton_->setVisible(false);
+    positionPanels();
+}
+
 void PetChatOverlay::setSpaceTransitTarget(const QPoint& landingPos)
 {
     spaceTransitActive_ = true;
@@ -296,7 +557,7 @@ void PetChatOverlay::setSpaceTransitTarget(const QPoint& landingPos)
     const bool activelySpeaking = interaction_.speech == OverlayInteraction::Speech::Generating
         || (voice_ && voice_->busy()) || chat_.busy();
     const qsizetype displayedLen = qMax<qsizetype>(0, fullSpeech_.size() - speechWindowStart_);
-    if (activelySpeaking && interaction_.bubbleVisible()
+    if (activelySpeaking && interaction_.bubbleVisible() && !bubble_->isThinking()
         && (displayedLen >= 28 || bubble_->visibleLines() >= 2)) {
         speechWindowStart_ = fullSpeech_.size();
         QChar prev;
@@ -327,6 +588,10 @@ void PetChatOverlay::endSpaceTransit()
 
 void PetChatOverlay::checkPointer()
 {
+    if (waitingReply_ || chat_.busy()) {
+        pointerWasAway_ = false;
+        return;
+    }
     const auto* focused = QApplication::focusWidget();
     if (focused && inputPanel_->isAncestorOf(focused)) {
         pointerWasAway_ = false;
@@ -356,6 +621,7 @@ void PetChatOverlay::closeInput()
 void PetChatOverlay::reset()
 {
     queuedFixedSpeech_.clear();
+    clearWaitingFeedback();
     if (voice_) {
         voice_->reset();
     }
@@ -372,6 +638,7 @@ void PetChatOverlay::reset()
     proactiveSpeech_ = false;
     input_->clear();
     input_->setReadOnly(false);
+    stopButton_->setVisible(false);
 }
 
 void PetChatOverlay::sayFixed(const QString& sentence)
@@ -395,10 +662,37 @@ void PetChatOverlay::sayRandom(const QString& sentence, const QByteArray& record
     presentSpeech(sentence, true, recording);
 }
 
+void PetChatOverlay::sayBanter(const QString& sentence)
+{
+    if (!pet_.isVisible() || chat_.busy() || (voice_ && voice_->busy()) || sentence.trimmed().isEmpty()) {
+        return;
+    }
+    queuedFixedSpeech_.clear();
+    presentSpeech(sentence, true);
+}
+
+QList<QRectF> PetChatOverlay::activeExclusionRects() const
+{
+    QList<QRectF> rects;
+    if (inputShown_ && inputPanel_ && inputPanel_->isVisible()) {
+        rects.append(QRectF(inputPanel_->frameGeometry()));
+    }
+    if (interaction_.bubbleVisible() && bubble_ && bubble_->isVisible()) {
+        rects.append(QRectF(bubble_->frameGeometry()));
+    }
+    return rects;
+}
+
+bool PetChatOverlay::isBusyOrSpeaking() const
+{
+    return waitingReply_ || chat_.busy() || (voice_ && voice_->busy()) || interaction_.bubbleVisible();
+}
+
 void PetChatOverlay::presentSpeech(const QString& sentence, bool proactive, const QByteArray& recording)
 {
     hideBubble_.stop();
     streamRefresh_.stop();
+    clearWaitingFeedback();
     pendingSpeech_.clear();
     fullSpeech_.clear();
     speechWindowStart_ = 0;
@@ -460,6 +754,9 @@ void PetChatOverlay::sendInput()
     pendingPrompt_ = text;
     if (chat_.send(text, error)) {
         input_->clear();
+        if (sendSoundEnabled_ && !quietMode_) {
+            QApplication::beep();
+        }
         emit interactionSent();
     } else {
         pendingPrompt_.clear();
@@ -478,6 +775,9 @@ void PetChatOverlay::showSpeech(const QString& text, bool generating)
 {
     if (text.trimmed().isEmpty()) {
         return;
+    }
+    if (waitingReply_) {
+        clearWaitingFeedback();
     }
     if (!text.startsWith(fullSpeech_.left(speechWindowStart_))) {
         speechWindowStart_ = 0;
@@ -515,7 +815,7 @@ void PetChatOverlay::showSpeech(const QString& text, bool generating)
 
 void PetChatOverlay::scheduleSpeechHide()
 {
-    if (interaction_.bubbleVisible()) {
+    if (interaction_.bubbleVisible() && !bubble_->isThinking()) {
         hideBubble_.start(qBound(5500, 4600 + 950 * bubble_->visibleLines(), 16000));
     }
 }
@@ -527,6 +827,7 @@ void PetChatOverlay::hideSpeech()
     fullSpeech_.clear();
     speechWindowStart_ = 0;
     speechContinuationPrefix_ = false;
+    bubble_->setThinking(false);
     bubble_->hide();
     updateActivity();
 }
@@ -540,8 +841,9 @@ void PetChatOverlay::fitInput(const QRect& area)
     const auto paragraphs = text.split(QLatin1Char('\n'));
     const QFontMetricsF metrics(input_->font());
     const int maxWidth = qMax(1, qMin(560, area.width()));
-    constexpr int horizontalPadding = 2 * (inputHorizontalPadding + documentMargin);
-    const int minWidth = qMin(qMax(168, qCeil(metrics.horizontalAdvance(input_->placeholderText())) + horizontalPadding),
+    const int buttonExtra = stopButton_->isVisible() ? (stopButtonSize + stopButtonSpacing) : 0;
+    const int horizontalPadding = 2 * (inputHorizontalPadding + documentMargin) + buttonExtra;
+    const int minWidth = qMin(qMax(168, qCeil(metrics.horizontalAdvance(input_->placeholderText())) + horizontalPadding + 6),
                               maxWidth);
     int width = minWidth;
     for (const auto& paragraph : paragraphs) {
@@ -581,7 +883,7 @@ void PetChatOverlay::fitInput(const QRect& area)
     }
     const int editorHeight = qBound(lineHeight, qCeil(height), maxHeight);
     input_->setFixedHeight(editorHeight);
-    inputPanel_->setFixedSize(width, editorHeight + 2 * inputVerticalPadding);
+    inputPanel_->setFixedSize(width, qMax(editorHeight, stopButtonSize) + 2 * inputVerticalPadding);
 }
 
 void PetChatOverlay::positionPanels()
@@ -613,7 +915,7 @@ void PetChatOverlay::positionPanels()
 
 void PetChatOverlay::updateActivity()
 {
-    const bool active = interaction_.inputVisible() || interaction_.bubbleVisible() || chat_.busy();
+    const bool active = interaction_.inputVisible() || interaction_.bubbleVisible() || chat_.busy() || waitingReply_;
     if (active != active_) {
         active_ = active;
         emit activityChanged(active);
@@ -634,12 +936,13 @@ bool PetChatOverlay::handleEscape(QEvent* event, bool composing)
     switch (command) {
     case Escape::Ignore: break;
     case Escape::StopReply:
-        queuedFixedSpeech_.clear();
-        chat_.stop();
+        stopActiveReply();
         break;
     case Escape::StopSpeech:
         queuedFixedSpeech_.clear();
         voice_->stopReading();
+        stopButton_->setVisible(false);
+        positionPanels();
         break;
     case Escape::CloseInput: closeInput(); break;
     case Escape::HideBubble: hideSpeech(); break;
@@ -682,6 +985,7 @@ bool PetChatOverlay::eventFilter(QObject* watched, QEvent* event)
                 return false;
             }
             queuedFixedSpeech_.clear();
+            clearWaitingFeedback();
             if (voice_) {
                 voice_->reset();
             }

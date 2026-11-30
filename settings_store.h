@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pet_flock.h"
 #include "pet_motion_rules.h"
 #include "space_transit.h"
 
@@ -48,6 +49,28 @@ public:
     void setAlwaysOnTop(const QString& role, bool enabled);
     bool showActivityMeter() const;
     void setShowActivityMeter(bool enabled);
+    bool chatRoleWaitCue() const;
+    void setChatRoleWaitCue(bool enabled);
+    bool chatSendSound() const;
+    void setChatSendSound(bool enabled);
+    bool multiPetFlockEnabled() const;
+    void setMultiPetFlockEnabled(bool enabled);
+    bool multiPetAiBanterEnabled() const;
+    void setMultiPetAiBanterEnabled(bool enabled);
+    bool normalizeVisualSize() const;
+    void setNormalizeVisualSize(bool enabled);
+    int targetVisualSizePx() const;
+    void setTargetVisualSizePx(int px);
+    bool formationEdgeReflow() const;
+    void setFormationEdgeReflow(bool enabled);
+    PetPersonalityPreset personality(const QString& role, PetPersonalityPreset fallback) const;
+    void setPersonality(const QString& role, PetPersonalityPreset preset);
+    bool qwenIdleUnloadEnabled() const;
+    void setQwenIdleUnloadEnabled(bool enabled);
+    int qwenMaxWorkers() const;
+    void setQwenMaxWorkers(int count);
+    BehaviorTuning behaviorTuning() const;
+    void setBehaviorTuning(const BehaviorTuning& tuning);
 
 private:
     QSettings settings_;

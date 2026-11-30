@@ -1,22 +1,38 @@
 #include "speech_playback.h"
+#include "app_diagnostics.h"
 #include "role_package.h"
 #include "speech_text.h"
+#include "voice_service_dialog.h"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
+#include <QDebug>
 #include <QDialog>
+#include <QEventLoop>
+#include <QPointer>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
+#include <QHBoxLayout>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QStackedWidget>
+#include <QMetaObject>
+#include <QtConcurrentRun>
 #include <QTextBoundaryFinder>
+#include <QUrlQuery>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <utility>
@@ -24,13 +40,12 @@
 namespace {
 const QString enabledKey = QStringLiteral("speech/enabled");
 const QString endpointKey = QStringLiteral("speech/endpoint");
-const QString systemVoiceKey = QStringLiteral("speech/useSystemVoice");
-const QString oldEngineKey = QStringLiteral("speech/engine");
-const QString defaultEndpoint = QStringLiteral("http://127.0.0.1:17860/v1/audio/speech");
+const QString defaultEndpoint = QStringLiteral("http://localhost:17860/v1/audio/speech");
 constexpr int firstAudioMs = 1200;
-constexpr int localFirstAudioMs = 6500;
+constexpr int localFirstAudioMs = 18000;
 constexpr int segmentPauseMs = 230;
 constexpr int stalledStreamMs = 3500;
+constexpr int localStalledStreamMs = 15000;
 constexpr int packetBytes = SpeechPlayback::sampleRate * 2 * 60 / 1000;
 constexpr int systemSpeechMs = 25000;
 
@@ -38,12 +53,6 @@ bool isLoopback(const QUrl& url)
 {
     return url.host() == QStringLiteral("127.0.0.1") || url.host() == QStringLiteral("localhost")
         || url.host() == QStringLiteral("::1");
-}
-
-bool systemVoiceEnabled(const QSettings& settings)
-{
-    const bool previouslySelectedSystem = settings.value(oldEngineKey, 0).toInt() == 1;
-    return settings.value(systemVoiceKey, previouslySelectedSystem).toBool();
 }
 
 QString roleKey(const QString& role, const QString& item)
@@ -113,6 +122,23 @@ QList<qsizetype> captionEnds(const QString& text, qsizetype offset)
     return ends;
 }
 
+QWidget* makeFilePickerRow(QWidget* parent, QLineEdit* edit, const QString& title, const QString& filter)
+{
+    auto* container = new QWidget(parent);
+    auto* row = new QHBoxLayout(container);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(6);
+    row->addWidget(edit, 1);
+    auto* browse = new QPushButton(QStringLiteral("浏览…"), container);
+    QObject::connect(browse, &QPushButton::clicked, parent, [parent, edit, title, filter] {
+        const QString picked = QFileDialog::getOpenFileName(parent, title, edit->text(), filter);
+        if (!picked.isEmpty()) {
+            edit->setText(picked);
+        }
+    });
+    row->addWidget(browse);
+    return container;
+}
 }
 
 SpeechPlayback::SpeechPlayback(QSettings& settings, std::unique_ptr<PcmOutput> output,
@@ -143,58 +169,174 @@ SpeechPlayback::~SpeechPlayback()
 
 void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
 {
-    QDialog dialog(&parent);
-    dialog.setWindowTitle(QStringLiteral("回复语音"));
-    auto* layout = new QFormLayout(&dialog);
+    Q_UNUSED(parent);
+    static QPointer<QDialog> activeVoiceDialog;
+    if (activeVoiceDialog) {
+        activeVoiceDialog->show();
+        activeVoiceDialog->raise();
+        activeVoiceDialog->activateWindow();
+        return;
+    }
+    QDialog dialog(nullptr);
+    dialog.setWindowModality(Qt::NonModal);
+    activeVoiceDialog = &dialog;
+    dialog.setWindowTitle(QStringLiteral("回复语音设置"));
+    dialog.setMinimumWidth(520);
+    auto* root = new QVBoxLayout(&dialog);
+
+    auto* topForm = new QFormLayout;
     auto* enabled = new QCheckBox(QStringLiteral("朗读桌宠发言"), &dialog);
     enabled->setChecked(settings_.value(enabledKey, false).toBool());
-    auto* useSystem = new QCheckBox(QStringLiteral("使用系统发音"), &dialog);
-    useSystem->setObjectName(QStringLiteral("useSystemVoice"));
-    useSystem->setChecked(systemVoiceEnabled(settings_));
-    auto* endpoint = new QLineEdit(settings_.value(endpointKey, defaultEndpoint).toString(), &dialog);
-    endpoint->setObjectName(QStringLiteral("voiceServiceEndpoint"));
-    endpoint->setMinimumWidth(325);
-    const auto zh = roleKey(roleId, QStringLiteral("zh"));
-    const auto ja = roleKey(roleId, QStringLiteral("ja"));
-    const auto lang = roleKey(roleId, QStringLiteral("language"));
-    auto* chinese = new QLineEdit(voiceName(roleId, QStringLiteral("zh")), &dialog);
-    auto* japanese = new QLineEdit(voiceName(roleId, QStringLiteral("ja")), &dialog);
+    topForm->addRow(enabled);
+
+    auto* backendPicker = new QComboBox(&dialog);
+    backendPicker->setObjectName(QStringLiteral("speechBackendPicker"));
+    const SpeechBackendId currentBackend = loadSpeechBackend(settings_);
+    int currentIdx = 0;
+    const auto& backends = availableSpeechBackends();
+    for (int i = 0; i < backends.size(); ++i) {
+        backendPicker->addItem(backends[i].displayName, static_cast<int>(backends[i].id));
+        if (backends[i].id == currentBackend) {
+            currentIdx = i;
+        }
+    }
+    backendPicker->setCurrentIndex(currentIdx);
+    topForm->addRow(QStringLiteral("发音引擎"), backendPicker);
+
+    const auto langKey = roleKey(roleId, QStringLiteral("language"));
     auto* language = new QComboBox(&dialog);
     language->addItems({QStringLiteral("自动识别"), QStringLiteral("中文"), QStringLiteral("日文")});
-    language->setCurrentIndex(qBound(0, settings_.value(lang, 0).toInt(), 2));
-    auto* tip = new QLabel(QStringLiteral("使用系统发音时直接选用 macOS 音色。使用千问时，待朗读的文本会发送到此地址。"
-        "远程地址使用 HTTPS。本机服务不可用时继续显示文字。"), &dialog);
-    tip->setWordWrap(true);
-    layout->addRow(enabled);
-    layout->addRow(useSystem);
-    layout->addRow(QStringLiteral("语音服务地址"), endpoint);
-    layout->addRow(QStringLiteral("当前角色语言"), language);
-    layout->addRow(QStringLiteral("中文音色名"), chinese);
-    layout->addRow(QStringLiteral("日文音色名"), japanese);
-    layout->addRow(tip);
-    const auto syncEngineFields = [=] {
-        const bool qwen = !useSystem->isChecked();
-        endpoint->setEnabled(qwen);
-        chinese->setEnabled(qwen);
-        japanese->setEnabled(qwen);
+    language->setCurrentIndex(qBound(0, settings_.value(langKey, 0).toInt(), 2));
+    topForm->addRow(QStringLiteral("当前角色语言"), language);
+    root->addLayout(topForm);
+
+    auto* stack = new QStackedWidget(&dialog);
+
+    // Page 0: Qwen3-TTS local / compatible server
+    auto* qwenPage = new QWidget(stack);
+    auto* qwenForm = new QFormLayout(qwenPage);
+    qwenForm->setContentsMargins(0, 8, 0, 4);
+    auto* qwenEndpoint = new QLineEdit(settings_.value(endpointKey, defaultEndpoint).toString(), qwenPage);
+    qwenEndpoint->setObjectName(QStringLiteral("voiceServiceEndpoint"));
+    const auto zh = roleKey(roleId, QStringLiteral("zh"));
+    const auto ja = roleKey(roleId, QStringLiteral("ja"));
+    auto* chinese = new QLineEdit(voiceName(roleId, QStringLiteral("zh")), qwenPage);
+    auto* japanese = new QLineEdit(voiceName(roleId, QStringLiteral("ja")), qwenPage);
+    auto* qwenTip = new QLabel(QStringLiteral(
+        "调用本机千问语音服务（默认 127.0.0.1:17860），支持流式 PCM 播放；角色已导入语料并识别台词后会自动使用自有音色。"), qwenPage);
+    qwenTip->setWordWrap(true);
+    qwenTip->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
+    qwenForm->addRow(QStringLiteral("语音服务地址"), qwenEndpoint);
+    qwenForm->addRow(QStringLiteral("中文音色名"), chinese);
+    qwenForm->addRow(QStringLiteral("日文音色名"), japanese);
+    qwenForm->addRow(qwenTip);
+    stack->addWidget(qwenPage);
+
+    // Page 1: GPT-SoVITS v2Pro / v2ProPlus (api_v2.py)
+    auto* gsvPage = new QWidget(stack);
+    auto* gsvForm = new QFormLayout(gsvPage);
+    gsvForm->setContentsMargins(0, 8, 0, 4);
+    auto* gsvInstallRow = new QWidget(gsvPage);
+    auto* gsvInstallLayout = new QHBoxLayout(gsvInstallRow);
+    gsvInstallLayout->setContentsMargins(0, 0, 0, 0);
+    auto* gsvLocalStatus = new QLabel(gsvInstallRow);
+    auto* gsvManageBtn = new QPushButton(gsvInstallRow);
+    const auto syncGsvLocalRow = [gsvLocalStatus, gsvManageBtn] {
+        const bool installed = isManagedGptSovitsInstalled();
+        gsvLocalStatus->setText(installed ? QStringLiteral("本机已安装 v2Pro/v2ProPlus")
+                                          : QStringLiteral("本机未安装（可一键下载约 2.2 GB）"));
+        gsvManageBtn->setText(installed ? QStringLiteral("启动 / 管理本机服务…")
+                                        : QStringLiteral("一键下载安装…"));
     };
-    connect(useSystem, &QCheckBox::toggled, &dialog, syncEngineFields);
-    syncEngineFields();
+    syncGsvLocalRow();
+    gsvInstallLayout->addWidget(gsvLocalStatus, 1);
+    gsvInstallLayout->addWidget(gsvManageBtn);
+    gsvForm->addRow(QStringLiteral("本机模型与服务"), gsvInstallRow);
+
+    auto* gsvEndpoint = new QLineEdit(loadGptSovitsEndpoint(settings_), gsvPage);
+    gsvEndpoint->setPlaceholderText(QStringLiteral("http://localhost:9880 或局域网/Tailscale 地址"));
+    QObject::connect(gsvManageBtn, &QPushButton::clicked, &dialog, [&] {
+        showGptSovitsManager(dialog, settings_);
+        syncGsvLocalRow();
+        gsvEndpoint->setText(loadGptSovitsEndpoint(settings_));
+    });
+    const QString editLang = language->currentIndex() == 2 ? QStringLiteral("ja") : QStringLiteral("zh");
+    const GptSovitsRoleConfig gsvCfg = loadGptSovitsRoleConfig(settings_, roleId, editLang);
+
+    auto* gsvRefPath = new QLineEdit(gsvCfg.refAudioPath, gsvPage);
+    gsvRefPath->setPlaceholderText(QStringLiteral("留空则自动使用角色库参考音（需 3–10 秒 WAV）"));
+    auto* gsvPromptText = new QLineEdit(gsvCfg.promptText, gsvPage);
+    gsvPromptText->setPlaceholderText(QStringLiteral("留空则自动使用角色库参考台词"));
+    auto* gsvGptWeights = new QLineEdit(gsvCfg.gptWeightsPath, gsvPage);
+    gsvGptWeights->setPlaceholderText(QStringLiteral("可选：该角色微调后的 GPT .ckpt 权重路径"));
+    auto* gsvSovitsWeights = new QLineEdit(gsvCfg.sovitsWeightsPath, gsvPage);
+    gsvSovitsWeights->setPlaceholderText(QStringLiteral("可选：该角色微调后的 SoVITS .pth 权重路径"));
+    auto* gsvTip = new QLabel(QStringLiteral(
+        "适配 GPT-SoVITS v2Pro / v2ProPlus 的 api_v2.py（默认 127.0.0.1:9880）。\n"
+        "支持连接本机或局域网 Windows N 卡服务；填写微调权重后会在发言前自动切换模型，音频自动重采样为 24kHz 播放。"), gsvPage);
+    gsvTip->setWordWrap(true);
+    gsvTip->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
+    gsvForm->addRow(QStringLiteral("api_v2 服务地址"), gsvEndpoint);
+    gsvForm->addRow(QStringLiteral("参考音频路径"),
+                    makeFilePickerRow(gsvPage, gsvRefPath, QStringLiteral("选择 3–10 秒 WAV 参考音"), QStringLiteral("WAV 音频 (*.wav)")));
+    gsvForm->addRow(QStringLiteral("参考音频台词"), gsvPromptText);
+    gsvForm->addRow(QStringLiteral("GPT 权重 (.ckpt)"),
+                    makeFilePickerRow(gsvPage, gsvGptWeights, QStringLiteral("选择 GPT 权重文件"), QStringLiteral("GPT 权重 (*.ckpt);;所有文件 (*)")));
+    gsvForm->addRow(QStringLiteral("SoVITS 权重 (.pth)"),
+                    makeFilePickerRow(gsvPage, gsvSovitsWeights, QStringLiteral("选择 SoVITS 权重文件"), QStringLiteral("SoVITS 权重 (*.pth);;所有文件 (*)")));
+    gsvForm->addRow(gsvTip);
+    stack->addWidget(gsvPage);
+
+    // Page 2: System native voice
+    auto* sysPage = new QWidget(stack);
+    auto* sysLayout = new QVBoxLayout(sysPage);
+    sysLayout->setContentsMargins(0, 12, 0, 12);
+    auto* sysTip = new QLabel(QStringLiteral(
+        "直接使用系统自带语音合成引擎（macOS AVSpeech / Windows SAPI），无需启动本地模型服务，零显存占用。"), sysPage);
+    sysTip->setWordWrap(true);
+    sysLayout->addWidget(sysTip);
+    sysLayout->addStretch();
+    stack->addWidget(sysPage);
+
+    root->addWidget(stack);
+
+    const auto syncBackendPage = [&] {
+        const auto id = static_cast<SpeechBackendId>(backendPicker->currentData().toInt());
+        if (id == SpeechBackendId::GptSovits) {
+            stack->setCurrentIndex(1);
+        } else if (id == SpeechBackendId::SystemVoice) {
+            stack->setCurrentIndex(2);
+        } else {
+            stack->setCurrentIndex(0);
+        }
+    };
+    connect(backendPicker, &QComboBox::currentIndexChanged, &dialog, syncBackendPage);
+    syncBackendPage();
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
-    layout->addRow(buttons);
+    root->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        if (enabled->isChecked() && !useSystem->isChecked() && (speechUrl(endpoint->text()).isEmpty()
-            || chinese->text().trimmed().isEmpty() || japanese->text().trimmed().isEmpty())) {
-            QMessageBox::information(&dialog, QStringLiteral("语音设置"),
-                                     QStringLiteral("请填写服务地址及两个音色名。远程地址使用 HTTPS，本机可用 HTTP。"));
-            return;
+        const auto selectedBackend = static_cast<SpeechBackendId>(backendPicker->currentData().toInt());
+        if (enabled->isChecked()) {
+            if (selectedBackend == SpeechBackendId::QwenLocal
+                && (speechUrl(qwenEndpoint->text()).isEmpty()
+                    || chinese->text().trimmed().isEmpty() || japanese->text().trimmed().isEmpty())) {
+                QMessageBox::information(&dialog, QStringLiteral("语音设置"),
+                                         QStringLiteral("请填写千问服务地址及中/日文音色名。远程地址使用 HTTPS，本机可用 HTTP。"));
+                return;
+            }
+            if (selectedBackend == SpeechBackendId::GptSovits
+                && normalizeGptSovitsBaseUrl(gsvEndpoint->text()).isEmpty()) {
+                QMessageBox::information(&dialog, QStringLiteral("语音设置"),
+                                         QStringLiteral("请填写有效的 GPT-SoVITS api_v2 地址（本机/局域网可用 HTTP，公网请用 HTTPS）。"));
+                return;
+            }
         }
+
         settings_.setValue(enabledKey, enabled->isChecked());
-        settings_.setValue(systemVoiceKey, useSystem->isChecked());
-        settings_.remove(oldEngineKey);
-        settings_.setValue(endpointKey, endpoint->text().trimmed());
+        saveSpeechBackend(settings_, selectedBackend);
+        settings_.setValue(endpointKey, qwenEndpoint->text().trimmed());
         for (const auto& entry : {qMakePair(zh, chinese->text().trimmed()), qMakePair(ja, japanese->text().trimmed())}) {
             if (entry.second == roleVoiceAlias(roleId, entry.first.section(u'/', -1))) {
                 settings_.remove(entry.first);
@@ -202,18 +344,43 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
                 settings_.setValue(entry.first, entry.second);
             }
         }
-        settings_.setValue(lang, language->currentIndex());
+        saveGptSovitsEndpoint(settings_, gsvEndpoint->text());
+        const QString saveLang = language->currentIndex() == 2 ? QStringLiteral("ja") : QStringLiteral("zh");
+        GptSovitsRoleConfig updatedGsv;
+        updatedGsv.refAudioPath = gsvRefPath->text().trimmed();
+        updatedGsv.promptText = gsvPromptText->text().trimmed();
+        updatedGsv.promptLang = saveLang;
+        updatedGsv.gptWeightsPath = gsvGptWeights->text().trimmed();
+        updatedGsv.sovitsWeightsPath = gsvSovitsWeights->text().trimmed();
+        saveGptSovitsRoleConfig(settings_, roleId, saveLang, updatedGsv);
+
+        settings_.setValue(langKey, language->currentIndex());
         settings_.sync();
         stopReading();
         dialog.accept();
     });
-    dialog.exec();
+    QEventLoop loop;
+    QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
+    dialog.show();
+    dialog.raise();
+    dialog.activateWindow();
+    loop.exec();
 }
 
 bool SpeechPlayback::available() const
 {
-    return !quiet_ && settings_.value(enabledKey, false).toBool()
-        && (systemVoiceEnabled(settings_) || !speechUrl(settings_.value(endpointKey, defaultEndpoint).toString()).isEmpty());
+    if (quiet_ || !settings_.value(enabledKey, false).toBool()) {
+        return false;
+    }
+    const auto backend = loadSpeechBackend(settings_);
+    if (backend == SpeechBackendId::SystemVoice) {
+        return true;
+    }
+    if (backend == SpeechBackendId::GptSovits) {
+        return !normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_)).isEmpty();
+    }
+    return !speechUrl(settings_.value(endpointKey, defaultEndpoint).toString()).isEmpty();
 }
 
 void SpeechPlayback::setQuiet(bool quiet)
@@ -224,30 +391,52 @@ void SpeechPlayback::setQuiet(bool quiet)
     }
 }
 
-void SpeechPlayback::setPackagedVoices(const QString& roleId, const QJsonObject& voices)
+void SpeechPlayback::setPackagedVoices(const QString& roleId, const QJsonObject& voices, const QJsonObject& cardVoices)
 {
     packagedRole_ = roleId;
     packagedVoices_ = voices;
+    cardVoices_ = cardVoices;
+}
+
+void SpeechPlayback::setPackagedVoiceFiles(const QString& roleId, const QMap<QString, QString>& refFilePaths)
+{
+    if (roleId == packagedRole_ || packagedRole_.isEmpty()) {
+        packagedRole_ = roleId;
+        packagedRefFiles_ = refFilePaths;
+    }
 }
 
 QString SpeechPlayback::voiceName(const QString& roleId, const QString& language) const
 {
     const auto endpoint = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
-    if (roleId == packagedRole_ && packagedVoices_.contains(language)
-        && (endpoint.host() == QStringLiteral("127.0.0.1") || endpoint.host() == QStringLiteral("localhost"))
-        && endpoint.port() == 17860) {
-        // An explicitly entered external voice name remains the user's override.
-        return settings_.value(roleKey(roleId, language), roleVoiceAlias(roleId, language)).toString();
+    const bool localDefault = (endpoint.host() == QStringLiteral("127.0.0.1") || endpoint.host() == QStringLiteral("localhost"))
+        && endpoint.port() == 17860;
+    if (roleId == packagedRole_ && packagedVoices_.contains(language) && localDefault) {
+        const QString overrideVoice = settings_.value(roleKey(roleId, language)).toString().trimmed();
+        if (!overrideVoice.isEmpty() && overrideVoice != language) {
+            return overrideVoice;
+        }
+        return roleVoiceAlias(roleId, language);
     }
-    return settings_.value(roleKey(roleId, language), language).toString();
+    const QString cardHint = (roleId == packagedRole_) ? cardVoices_.value(language).toString().trimmed() : QString{};
+    const QString fallback = !cardHint.isEmpty() ? cardHint : language;
+    return settings_.value(roleKey(roleId, language), fallback).toString();
 }
 
 void SpeechPlayback::begin(const QString& roleId)
 {
     reset();
+    currentRoleId_ = roleId;
     if (available()) {
-        url_ = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
-        usingSystem_ = systemVoiceEnabled(settings_);
+        activeBackend_ = loadSpeechBackend(settings_);
+        usingSystem_ = (activeBackend_ == SpeechBackendId::SystemVoice);
+        if (activeBackend_ == SpeechBackendId::GptSovits) {
+            url_ = normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_));
+            network_.setProxy(isPrivateOrLoopbackHost(url_.host()) ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
+        } else {
+            url_ = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
+            network_.setProxy(isLoopback(url_) ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
+        }
         chineseVoice_ = voiceName(roleId, QStringLiteral("zh"));
         japaneseVoice_ = voiceName(roleId, QStringLiteral("ja"));
         const int language = settings_.value(roleKey(roleId, QStringLiteral("language")), 0).toInt();
@@ -405,13 +594,14 @@ void SpeechPlayback::tickPause()
 
 void SpeechPlayback::launchNext()
 {
-    if (pausing_ || !speaking_ || reply_ || segments_.isEmpty()
+    if (pausing_ || !speaking_ || reply_ || weightReply_ || decodingWav_ || segments_.isEmpty()
         || segments_.head().kind != Segment::Kind::Spoken
         || submittedFrames_ - output_->playedFrames() > 2 * sampleRate) {
         return;
     }
     current_ = segments_.dequeue();
-    const bool waitingForLocalStart = !firstAudio_ && isLoopback(url_);
+    const bool local = isPrivateOrLoopbackHost(url_.host());
+    const bool waitingForLocalStart = !firstAudio_ && local;
     if (!firstAudio_) {
         firstAudioTimer_.start(waitingForLocalStart ? localFirstAudioMs : firstAudioMs);
     }
@@ -421,9 +611,22 @@ void SpeechPlayback::launchNext()
     }
     selectLanguage();
     currentHasAudio_ = false;
+    if (activeBackend_ == SpeechBackendId::GptSovits) {
+        launchGptSovitsRequest();
+    } else {
+        launchQwenRequest();
+    }
+}
+
+void SpeechPlayback::launchQwenRequest()
+{
+    const bool local = isLoopback(url_);
+    const bool waitingForLocalStart = !firstAudio_ && local;
+    const QString traceId = AppDiagnostics::newTraceId();
     QNetworkRequest request(url_);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setRawHeader("Accept", "audio/pcm");
+    request.setRawHeader("X-Request-Id", traceId.toUtf8());
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     const auto voice = language_ == QStringLiteral("ja") ? japaneseVoice_ : chineseVoice_;
     reply_ = network_.post(request, QJsonDocument(QJsonObject{
@@ -434,42 +637,127 @@ void SpeechPlayback::launchNext()
     }).toJson(QJsonDocument::Compact));
     connect(reply_, &QNetworkReply::readyRead, this, [this] { receive(false); });
     connect(reply_, &QNetworkReply::finished, this, &SpeechPlayback::finishRequest);
-    streamTimer_.start(waitingForLocalStart ? localFirstAudioMs : stalledStreamMs);
+    streamTimer_.start(waitingForLocalStart ? localFirstAudioMs : (local ? localStalledStreamMs : stalledStreamMs));
 }
 
-void SpeechPlayback::selectLanguage()
+void SpeechPlayback::switchGptSovitsWeight(const QString& endpointPath, const QString& weightsPath, bool isGpt)
 {
-    if (language_.isEmpty()) {
-        static const QRegularExpression kana(QStringLiteral("[ぁ-ヿ]"));
-        language_ = kana.match(current_.text).hasMatch() ? QStringLiteral("ja") : QStringLiteral("zh");
-    }
-}
+    QUrl reqUrl = url_;
+    reqUrl.setPath(url_.path() + endpointPath);
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("weights_path"), weightsPath);
+    reqUrl.setQuery(query);
 
-void SpeechPlayback::receive(bool last)
-{
-    if (!reply_) {
-        return;
-    }
-    const auto content = reply_->header(QNetworkRequest::ContentTypeHeader).toString();
-    if (reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200
-        || !content.startsWith(QStringLiteral("audio/pcm"))) {
-        finishReading();
-        return;
-    }
-    const auto bytes = reply_->readAll();
-    pendingPcm_.append(bytes);
-    if (!bytes.isEmpty()) {
-        streamTimer_.start(stalledStreamMs);
-    }
-    if (last && pendingPcm_.size() % 2) {
-        finishReading();
-        return;
-    }
-    while (pendingPcm_.size() >= packetBytes || (last && !pendingPcm_.isEmpty())) {
-        const auto count = qMin<qsizetype>(pendingPcm_.size(), packetBytes);
-        if (!output_->append(pendingPcm_.left(count))) {
+    QNetworkRequest request(reqUrl);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    weightReply_ = network_.get(request);
+    streamTimer_.start(localFirstAudioMs);
+    connect(weightReply_, &QNetworkReply::finished, this, [this, weightsPath, isGpt] {
+        auto* finished = std::exchange(weightReply_, nullptr);
+        if (!finished) {
+            return;
+        }
+        const int status = finished->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const bool ok = finished->error() == QNetworkReply::NoError && status >= 200 && status < 300;
+        if (ok) {
+            if (isGpt) {
+                lastGptWeights_ = weightsPath;
+            } else {
+                lastSovitsWeights_ = weightsPath;
+            }
+        } else {
+            qWarning().noquote() << QStringLiteral("GPT-SoVITS 切换权重失败（HTTP %1）：%2")
+                                        .arg(status).arg(finished->errorString());
+        }
+        finished->deleteLater();
+        if (!speaking_) {
+            return;
+        }
+        if (!ok) {
             finishReading();
             return;
+        }
+        launchGptSovitsRequest();
+    });
+}
+
+void SpeechPlayback::launchGptSovitsRequest()
+{
+    const QString lang = language_.isEmpty() ? QStringLiteral("zh") : language_;
+    GptSovitsRoleConfig cfg = loadGptSovitsRoleConfig(settings_, currentRoleId_, lang);
+    if (cfg.refAudioPath.isEmpty() && lang != QStringLiteral("zh")) {
+        const auto zhCfg = loadGptSovitsRoleConfig(settings_, currentRoleId_, QStringLiteral("zh"));
+        if (!zhCfg.refAudioPath.isEmpty()) {
+            cfg = zhCfg;
+        }
+    }
+
+    if (!cfg.gptWeightsPath.isEmpty() && cfg.gptWeightsPath != lastGptWeights_) {
+        switchGptSovitsWeight(QStringLiteral("/set_gpt_weights"), cfg.gptWeightsPath, true);
+        return;
+    }
+    if (!cfg.sovitsWeightsPath.isEmpty() && cfg.sovitsWeightsPath != lastSovitsWeights_) {
+        switchGptSovitsWeight(QStringLiteral("/set_sovits_weights"), cfg.sovitsWeightsPath, false);
+        return;
+    }
+
+    QString refAudio = cfg.refAudioPath;
+    QString promptText = cfg.promptText;
+    QString promptLang = cfg.promptLang;
+    if (refAudio.isEmpty() && currentRoleId_ == packagedRole_) {
+        if (packagedRefFiles_.contains(lang)) {
+            refAudio = packagedRefFiles_.value(lang);
+            promptLang = lang;
+            if (promptText.isEmpty()) {
+                promptText = packagedVoices_.value(lang).toObject().value(QStringLiteral("ref_text")).toString().trimmed();
+            }
+        } else if (!packagedRefFiles_.isEmpty()) {
+            const auto firstKey = packagedRefFiles_.firstKey();
+            refAudio = packagedRefFiles_.value(firstKey);
+            promptLang = firstKey;
+            if (promptText.isEmpty()) {
+                promptText = packagedVoices_.value(firstKey).toObject().value(QStringLiteral("ref_text")).toString().trimmed();
+            }
+        }
+    }
+    if (refAudio.isEmpty()) {
+        qWarning().noquote() << QStringLiteral("GPT-SoVITS 缺少参考音频路径（请在「回复语音设置…」中填写或先为角色导入语料并识别台词）。");
+        finishReading();
+        return;
+    }
+
+    const QString traceId = AppDiagnostics::newTraceId();
+    QUrl ttsUrl = url_;
+    ttsUrl.setPath(url_.path() + QStringLiteral("/tts"));
+    QNetworkRequest request(ttsUrl);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setRawHeader("Accept", "audio/wav");
+    request.setRawHeader("X-Request-Id", traceId.toUtf8());
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+
+    pendingWav_.clear();
+    reply_ = network_.post(request, buildGptSovitsTtsPayload(current_.text, lang, refAudio, promptText, promptLang));
+    connect(reply_, &QNetworkReply::readyRead, this, [this] {
+        if (reply_) {
+            pendingWav_.append(reply_->readAll());
+            streamTimer_.start(localStalledStreamMs);
+        }
+    });
+    connect(reply_, &QNetworkReply::finished, this, &SpeechPlayback::finishGptSovitsRequest);
+    streamTimer_.start(localFirstAudioMs);
+}
+
+bool SpeechPlayback::feedPcmChunks(const QByteArray& pcmBytes, bool flushAll)
+{
+    pendingPcm_.append(pcmBytes);
+    if (flushAll && pendingPcm_.size() % 2) {
+        pendingPcm_.chop(1);
+    }
+    while (pendingPcm_.size() >= packetBytes || (flushAll && !pendingPcm_.isEmpty())) {
+        const auto count = qMin<qsizetype>(pendingPcm_.size(), packetBytes);
+        if (!output_->append(pendingPcm_.left(count))) {
+            qWarning().noquote() << QStringLiteral("音频输出设备写入失败，已停止朗读。");
+            return false;
         }
         pendingPcm_.remove(0, count);
         if (!currentHasAudio_) {
@@ -486,12 +774,147 @@ void SpeechPlayback::receive(bool last)
             firstAudioTimer_.stop();
         }
     }
+    return true;
+}
+
+void SpeechPlayback::finishGptSovitsRequest()
+{
+    if (!reply_) {
+        return;
+    }
+    const int statusCode = reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    pendingWav_.append(reply_->readAll());
+    if (reply_->error() != QNetworkReply::NoError || statusCode != 200) {
+        qWarning().noquote() << QStringLiteral("GPT-SoVITS 请求失败：%1 (HTTP %2) %3")
+                                    .arg(reply_->errorString()).arg(statusCode)
+                                    .arg(QString::fromUtf8(pendingWav_.left(240)));
+        finishReading();
+        return;
+    }
+    reply_->deleteLater();
+    reply_ = nullptr;
+    streamTimer_.stop();
+
+    QByteArray wavBytes = std::exchange(pendingWav_, {});
+    const quint64 gen = ++decodeGen_;
+    decodingWav_ = true;
+    const QPointer<SpeechPlayback> guard(this);
+    (void)QtConcurrent::run([guard, gen, wavBytes = std::move(wavBytes)]() mutable {
+        QString decodeErr;
+        QByteArray pcm = decodeWavToPcm24kMono(wavBytes, &decodeErr);
+        QMetaObject::invokeMethod(qApp, [guard, gen, pcm = std::move(pcm), decodeErr = std::move(decodeErr)]() mutable {
+            if (!guard || guard->decodeGen_ != gen || !guard->speaking_) {
+                return;
+            }
+            guard->decodingWav_ = false;
+            if (pcm.isEmpty()) {
+                qWarning().noquote() << QStringLiteral("GPT-SoVITS 音频解码失败：%1").arg(decodeErr);
+                guard->finishReading();
+                return;
+            }
+            if (!guard->feedPcmChunks(pcm, true) || !guard->currentHasAudio_) {
+                guard->finishReading();
+                return;
+            }
+            auto& caption = guard->captions_.back();
+            caption.complete = true;
+            if (!caption.ends.isEmpty()) {
+                const qreal observed = qBound(700.0, qreal(caption.frames) / caption.ends.size(), 14000.0);
+                guard->framesPerGlyph_ = .35 * guard->framesPerGlyph_ + .65 * observed;
+            }
+            guard->tick();
+        }, Qt::QueuedConnection);
+    });
+}
+
+bool SpeechPlayback::tryRoleCardVoiceFallback()
+{
+    if (retriedVoiceFallback_ || activeBackend_ != SpeechBackendId::QwenLocal || !isLoopback(url_)) {
+        return false;
+    }
+    const QString currentVoice = language_ == QStringLiteral("ja") ? japaneseVoice_ : chineseVoice_;
+    QString hint;
+    if (!packagedRole_.isEmpty() && packagedVoices_.contains(language_)) {
+        const QString alias = roleVoiceAlias(packagedRole_, language_);
+        if (alias != currentVoice) {
+            hint = alias;
+        }
+    }
+    if (hint.isEmpty()) {
+        hint = cardVoices_.value(language_).toString().trimmed();
+    }
+    if (hint.isEmpty() || hint == currentVoice) {
+        return false;
+    }
+    retriedVoiceFallback_ = true;
+    if (auto* failed = std::exchange(reply_, nullptr)) {
+        disconnect(failed, nullptr, this, nullptr);
+        failed->abort();
+        failed->deleteLater();
+    }
+    streamTimer_.stop();
+    firstAudioTimer_.stop();
+    if (language_ == QStringLiteral("ja")) {
+        japaneseVoice_ = hint;
+    } else {
+        chineseVoice_ = hint;
+    }
+    if (!current_.text.isEmpty()) {
+        segments_.prepend(std::move(current_));
+        current_ = {};
+    }
+    QTimer::singleShot(0, this, &SpeechPlayback::tick);
+    return true;
+}
+
+void SpeechPlayback::selectLanguage()
+{
+    if (language_.isEmpty()) {
+        static const QRegularExpression kana(QStringLiteral("[ぁ-ヿ]"));
+        language_ = kana.match(current_.text).hasMatch() ? QStringLiteral("ja") : QStringLiteral("zh");
+    }
+}
+
+void SpeechPlayback::receive(bool last)
+{
+    if (!reply_) {
+        return;
+    }
+    const int statusCode = reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const auto content = reply_->header(QNetworkRequest::ContentTypeHeader).toString();
+    if (statusCode != 200 || !content.startsWith(QStringLiteral("audio/pcm"))) {
+        if ((statusCode == 400 || statusCode == 503) && tryRoleCardVoiceFallback()) {
+            return;
+        }
+        qWarning().noquote() << QStringLiteral("语音服务响应异常：HTTP %1 (%2)").arg(statusCode).arg(content);
+        finishReading();
+        return;
+    }
+    const auto bytes = reply_->readAll();
+    if (!bytes.isEmpty()) {
+        streamTimer_.start(isLoopback(url_) ? localStalledStreamMs : stalledStreamMs);
+    }
+    if (last && (pendingPcm_.size() + bytes.size()) % 2) {
+        finishReading();
+        return;
+    }
+    if (!feedPcmChunks(bytes, last)) {
+        finishReading();
+        return;
+    }
     tick();
 }
 
 void SpeechPlayback::finishRequest()
 {
     if (!reply_ || reply_->error() != QNetworkReply::NoError) {
+        if (reply_) {
+            const int statusCode = reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if ((statusCode == 400 || statusCode == 503) && tryRoleCardVoiceFallback()) {
+                return;
+            }
+            qWarning().noquote() << QStringLiteral("语音请求失败：%1 (HTTP %2)").arg(reply_->errorString()).arg(statusCode);
+        }
         finishReading();
         return;
     }
@@ -553,14 +976,14 @@ void SpeechPlayback::tick()
     if (pausing_) {
         tickPause();
     }
-    if (!pausing_ && !reply_ && captions_.isEmpty() && played >= submittedFrames_
+    if (!pausing_ && !reply_ && !weightReply_ && !decodingWav_ && captions_.isEmpty() && played >= submittedFrames_
         && !segments_.isEmpty() && segments_.head().kind == Segment::Kind::Pause) {
         startPause(segments_.dequeue());
     }
     if (!pausing_) {
         launchNext();
     }
-    if (finished_ && !reply_ && !pausing_ && segments_.isEmpty() && captions_.isEmpty() && played >= submittedFrames_) {
+    if (finished_ && !reply_ && !weightReply_ && !decodingWav_ && !pausing_ && segments_.isEmpty() && captions_.isEmpty() && played >= submittedFrames_) {
         finishReading();
     }
 }
@@ -673,6 +1096,8 @@ void SpeechPlayback::stopReading()
 
 void SpeechPlayback::clearAudio()
 {
+    ++decodeGen_;
+    decodingWav_ = false;
     if (playingRecording_) {
         recording_->reset();
         playingRecording_ = false;
@@ -682,6 +1107,11 @@ void SpeechPlayback::clearAudio()
         reply->abort();
         reply->deleteLater();
     }
+    if (auto* wReply = std::exchange(weightReply_, nullptr)) {
+        disconnect(wReply, nullptr, this, nullptr);
+        wReply->abort();
+        wReply->deleteLater();
+    }
     phraseTimer_.stop();
     firstAudioTimer_.stop();
     streamTimer_.stop();
@@ -689,6 +1119,7 @@ void SpeechPlayback::clearAudio()
     segments_.clear();
     captions_.clear();
     pendingPcm_.clear();
+    pendingWav_.clear();
     current_ = {};
     if (systemReading_) {
         system_->reset();
@@ -711,5 +1142,5 @@ void SpeechPlayback::reset()
     language_.clear();
     cut_ = shown_ = 0;
     framesPerGlyph_ = 0;
-    manages_ = speaking_ = finished_ = firstAudio_ = usingSystem_ = false;
+    manages_ = speaking_ = finished_ = firstAudio_ = usingSystem_ = retriedVoiceFallback_ = false;
 }

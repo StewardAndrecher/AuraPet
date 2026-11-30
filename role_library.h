@@ -79,6 +79,7 @@ public:
     static QString builtInName();
     static QString legacyId();
     bool open(const QString& databasePath, QString& error);
+    bool openReadOnly(const QString& databasePath, QString& error);
     QString databasePath() const { return database_.databaseName(); }
     bool backupTo(const QString& file, QString& error) const;
     static bool backupDatabaseFile(const QString& sourceDatabasePath, const QString& destinationFile, QString& error);
@@ -103,7 +104,8 @@ public:
     bool saveRandomSpeech(const QString& id, const QJsonObject& config, QString& error);
     bool saveShare(const QString& id, const RoleShare& share, QString& error);
     QString matchingPackage(const QString& packageId, QString& error) const;
-    QString importPackage(const RolePackage& package, const QString& replace, QString& error);
+    QString importPackage(const RolePackage& package, const QString& replace, QString& error,
+                          bool includeChatHistory = false);
     QString packageIdFor(const QString& id, QString& error) const;
     QList<ChatMessage> chatHistory(const QString& id, int limit, QString& error,
                                   qint64 after = 0, bool includeProactive = true) const;

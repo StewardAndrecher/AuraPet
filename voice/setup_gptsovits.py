@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Cross-platform (macOS + Windows) one-click installer & local api_v2 launcher for GPT-SoVITS v2Pro / v2ProPlus."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+GSV_REPO_PATH = "/RVC-Boss/GPT-SoVITS.git"
+GSV_HF_REPO = "lj1995/GPT-SoVITS"
+
+_child = None
+
+
+def _interrupted(*_):
+    if _child is not None and _child.poll() is None:
+        try:
+            if os.name == "nt":
+                _child.terminate()
+            else:
+                os.killpg(_child.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    raise KeyboardInterrupt
+
+
+def _build_url(scheme, host, path):
+    return urllib.parse.urlunsplit((scheme, host, path, "", ""))
+
+
+def _run(command, cwd=None, env=None, allow_fail=False):
+    global _child
+    kwargs = {
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    with subprocess.Popen([str(a) for a in command], **kwargs) as proc:
+        _child = proc
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+        code = proc.wait()
+        _child = None
+        if code != 0 and not allow_fail:
+            raise RuntimeError(f"命令执行失败（退出码 {code}）。")
+        return code
+
+
+def _venv_python(venv_dir):
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def _find_curl():
+    if sys.platform == "darwin" and Path("/usr/bin/curl").is_file():
+        return "/usr/bin/curl"
+    return shutil.which("curl") or shutil.which("curl.exe")
+
+
+def _probe_host(host, timeout=4.0):
+    url = _build_url("https", host, "/")
+    curl = _find_curl()
+    if curl:
+        try:
+            res = subprocess.run(
+                [curl, "-sI", "--connect-timeout", str(int(timeout)), "--max-time", str(int(timeout) + 2), url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            return res.returncode == 0
+        except OSError:
+            pass
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "AuraPet-GSV/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _select_hf_endpoint():
+    existing = os.environ.get("HF_ENDPOINT", "").strip()
+    if existing:
+        return existing.rstrip("/")
+    if _probe_host("huggingface.co", timeout=3.5):
+        return _build_url("https", "huggingface.co", "")
+    print("检测到直连 huggingface.co 较慢或不可达，自动切换镜像源 hf-mirror.com …", flush=True)
+    return _build_url("https", "hf-mirror.com", "")
+
+
+def _has_nvidia_gpu():
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return False
+    try:
+        res = subprocess.run([smi, "-L"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+        return res.returncode == 0 and "GPU" in res.stdout
+    except Exception:
+        return False
+
+
+def _repo_dir(install_dir):
+    return install_dir / "GPT-SoVITS"
+
+
+def _weights_present(repo_dir, variant):
+    pm = repo_dir / "GPT_SoVITS" / "pretrained_models"
+    sovits_name = "s2Gv2ProPlus.pth" if variant == "v2ProPlus" else "s2Gv2Pro.pth"
+    required = [
+        pm / "s1v3.ckpt",
+        pm / "v2Pro" / sovits_name,
+        pm / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt",
+        pm / "chinese-hubert-base" / "config.json",
+        pm / "chinese-roberta-wwm-ext-large" / "config.json",
+    ]
+    return all(p.is_file() and p.stat().st_size > 0 for p in required)
+
+
+def _write_tts_config(repo_dir, variant, is_half):
+    cfg_dir = repo_dir / "GPT_SoVITS" / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    sovits_file = "s2Gv2ProPlus.pth" if variant == "v2ProPlus" else "s2Gv2Pro.pth"
+    device = "cuda" if is_half else "cpu"
+    content = (
+        "custom:\n"
+        "  bert_base_path: GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large\n"
+        "  cnhuhbert_base_path: GPT_SoVITS/pretrained_models/chinese-hubert-base\n"
+        f"  device: {device}\n"
+        f"  is_half: {'true' if is_half else 'false'}\n"
+        "  t2s_weights_path: GPT_SoVITS/pretrained_models/s1v3.ckpt\n"
+        f"  version: {variant}\n"
+        f"  vits_weights_path: GPT_SoVITS/pretrained_models/v2Pro/{sovits_file}\n"
+    )
+    (cfg_dir / "aurapet_tts_infer.yaml").write_text(content, encoding="utf-8")
+
+
+def cmd_status(args):
+    install_dir = args.install_dir.resolve()
+    repo = _repo_dir(install_dir)
+    venv_py = _venv_python(repo / ".venv")
+    meta_path = install_dir / "installed.json"
+    variant = "v2ProPlus"
+    if meta_path.is_file():
+        try:
+            variant = json.loads(meta_path.read_text(encoding="utf-8")).get("variant", "v2ProPlus")
+        except Exception:
+            pass
+    installed = (
+        (repo / "api_v2.py").is_file()
+        and venv_py.is_file()
+        and _weights_present(repo, variant)
+    )
+    print(json.dumps({
+        "installed": installed,
+        "root": str(repo),
+        "variant": variant,
+        "python": str(venv_py) if venv_py.is_file() else "",
+    }, ensure_ascii=False), flush=True)
+
+
+def cmd_install(args):
+    install_dir = args.install_dir.resolve()
+    install_dir.mkdir(parents=True, exist_ok=True)
+    repo = _repo_dir(install_dir)
+    variant = args.variant
+
+    git = shutil.which("git")
+    if not git:
+        raise RuntimeError("未检测到 Git，请先安装 Git（macOS 可执行 xcode-select --install）后重试。")
+
+    env = os.environ.copy()
+    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+
+    if not (repo / "api_v2.py").is_file():
+        if repo.exists():
+            shutil.rmtree(repo, ignore_errors=True)
+        print("[1/4] 正在克隆 GPT-SoVITS 官方源码仓库…", flush=True)
+        repo_url = _build_url("https", "github.com", GSV_REPO_PATH)
+        if _run([git, "clone", "--depth", "1", repo_url, str(repo)], env=env, allow_fail=True) != 0:
+            shutil.rmtree(repo, ignore_errors=True)
+            raise RuntimeError("克隆 GPT-SoVITS 仓库失败，请检查网络连接或稍后重试。")
+    else:
+        print("[1/4] 已检测到本地 GPT-SoVITS 源码目录，跳过克隆。", flush=True)
+
+    venv_dir = repo / ".venv"
+    py_bin = _venv_python(venv_dir)
+    uv = shutil.which("uv")
+    if not uv:
+        local_uv = Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
+        if local_uv.is_file():
+            uv = str(local_uv)
+
+    print("[2/4] 正在初始化隔离 Python 运行环境与依赖（首次需几分钟）…", flush=True)
+    if not py_bin.is_file():
+        if uv:
+            _run([uv, "venv", "--python", sys.executable, str(venv_dir)], env=env)
+        else:
+            _run([sys.executable, "-m", "venv", str(venv_dir)], env=env)
+
+    pypi_mirrors = [[], ["-i", _build_url("https", "pypi.tuna.tsinghua.edu.cn", "/simple")]]
+
+    def pip_install(pkgs, extra_args=None):
+        extra_args = extra_args or []
+        for mirror in pypi_mirrors:
+            cmd = ([uv, "pip", "install", "--python", str(py_bin)] if uv else [str(py_bin), "-m", "pip", "install"])
+            if _run([*cmd, *mirror, *extra_args, *pkgs], env=env, allow_fail=True) == 0:
+                return
+        raise RuntimeError(f"安装依赖失败：{', '.join(pkgs)}")
+
+    if not uv:
+        _run([str(py_bin), "-m", "pip", "install", "--upgrade", "pip"], env=env, allow_fail=True)
+
+    has_cuda = (os.name == "nt" or platform.system() == "Linux") and _has_nvidia_gpu()
+    if has_cuda:
+        print("检测到 NVIDIA 显卡，正在安装 CUDA 版 PyTorch…", flush=True)
+        pip_install(["torch", "torchaudio"], extra_args=["--index-url", _build_url("https", "download.pytorch.org", "/whl/cu124")])
+    else:
+        print("正在安装 PyTorch 与音频依赖…", flush=True)
+        pip_install(["torch", "torchaudio"])
+
+    pip_install([
+        "huggingface-hub", "numpy", "scipy", "librosa", "soundfile", "fastapi", "uvicorn",
+        "pydantic", "pyyaml", "transformers", "einops", "jieba", "pypinyin", "cn2an",
+        "g2p_en", "wordsegment", "LangSegment", "onnxruntime", "chardet", "tqdm",
+    ])
+    req_file = repo / "requirements.txt"
+    if req_file.is_file():
+        _run(
+            ([uv, "pip", "install", "--python", str(py_bin), "-r", str(req_file)]
+             if uv else [str(py_bin), "-m", "pip", "install", "-r", str(req_file)]),
+            cwd=repo, env=env, allow_fail=True,
+        )
+
+    print(f"[3/4] 正在下载 GPT-SoVITS {variant} 官方预训练权重（约 2.2 GB，支持断点续传）…", flush=True)
+    hf_endpoint = _select_hf_endpoint()
+    dl_env = env.copy()
+    dl_env["HF_ENDPOINT"] = hf_endpoint
+    dl_env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    pm_dir = repo / "GPT_SoVITS" / "pretrained_models"
+    pm_dir.mkdir(parents=True, exist_ok=True)
+    patterns = [
+        "s1v3.ckpt",
+        f"v2Pro/s2G{variant}.pth",
+        f"v2Pro/s2D{variant}.pth",
+        "sv/pretrained_eres2netv2w24s4ep4.ckpt",
+        "chinese-hubert-base/*",
+        "chinese-roberta-wwm-ext-large/*",
+    ]
+    dl_code = (
+        "from huggingface_hub import snapshot_download; "
+        f"snapshot_download(repo_id={GSV_HF_REPO!r}, local_dir={str(pm_dir)!r}, "
+        f"allow_patterns={patterns!r})"
+    )
+    _run([str(py_bin), "-c", dl_code], env=dl_env)
+
+    if not _weights_present(repo, variant):
+        raise RuntimeError("预训练权重下载不完整，请重新点击「一键下载安装」继续断点续传。")
+
+    print("[4/4] 正在生成 AuraPet 专用 api_v2 配置文件…", flush=True)
+    _write_tts_config(repo, variant, is_half=has_cuda)
+    meta = {
+        "installed": True,
+        "variant": variant,
+        "root": str(repo),
+        "python": str(py_bin),
+        "cuda": has_cuda,
+    }
+    (install_dir / "installed.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"GPT-SoVITS {variant} 安装完成！现在可以直接点击「启动本地服务」。", flush=True)
+
+
+def cmd_serve(args):
+    install_dir = args.install_dir.resolve()
+    repo = _repo_dir(install_dir)
+    py_bin = _venv_python(repo / ".venv")
+    api_script = repo / "api_v2.py"
+    if not api_script.is_file() or not py_bin.is_file():
+        raise RuntimeError("尚未完成 GPT-SoVITS 安装，请先点击「一键下载安装」。")
+    cfg_path = repo / "GPT_SoVITS" / "configs" / "aurapet_tts_infer.yaml"
+    if not cfg_path.is_file():
+        _write_tts_config(repo, args.variant, is_half=_has_nvidia_gpu())
+
+    env = os.environ.copy()
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env["PYTHONPATH"] = str(repo) + os.pathsep + str(repo / "GPT_SoVITS")
+    host = "localhost"
+    print(f"正在启动 GPT-SoVITS api_v2 服务（http://{host}:{args.port}）…", flush=True)
+    _run(
+        [str(py_bin), "-u", str(api_script), "-a", host, "-p", str(args.port), "-c", str(cfg_path)],
+        cwd=repo, env=env,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="AuraPet GPT-SoVITS v2Pro / v2ProPlus 一键安装与服务管理")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status")
+    p_status.add_argument("--install-dir", type=Path, required=True)
+
+    p_install = sub.add_parser("install")
+    p_install.add_argument("--install-dir", type=Path, required=True)
+    p_install.add_argument("--variant", choices=("v2ProPlus", "v2Pro"), default="v2ProPlus")
+
+    p_serve = sub.add_parser("serve")
+    p_serve.add_argument("--install-dir", type=Path, required=True)
+    p_serve.add_argument("--port", type=int, default=9880)
+    p_serve.add_argument("--variant", choices=("v2ProPlus", "v2Pro"), default="v2ProPlus")
+
+    args = parser.parse_args()
+    if args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "install":
+        cmd_install(args)
+    elif args.cmd == "serve":
+        cmd_serve(args)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _interrupted)
+    signal.signal(signal.SIGINT, _interrupted)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:
+        print(f"GPT-SoVITS 管理任务未完成：{exc}", file=sys.stderr, flush=True)
+        sys.exit(1)

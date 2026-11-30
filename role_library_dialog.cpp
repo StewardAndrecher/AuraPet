@@ -13,7 +13,9 @@
 
 #include <QCheckBox>
 #include <QContextMenuEvent>
+#include <QCoreApplication>
 #include <QDialog>
+#include <QEventLoop>
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -706,7 +708,7 @@ public:
         grid_->setContentsMargins(gridMargin, gridMargin, gridMargin, gridMargin);
         grid_->setHorizontalSpacing(gridSpacing);
         grid_->setVerticalSpacing(gridSpacing);
-        grid_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        grid_->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
     }
 
     void setTiles(QList<RoleTileWidget*> tiles)
@@ -748,26 +750,36 @@ private:
         const int effectiveWidth = viewportWidth_ > 0 ? viewportWidth_ : width();
         const int usable = qMax(tileWidth, effectiveWidth - gridMargin * 2);
         const int cols = qMax(1, (usable + gridSpacing) / (tileWidth + gridSpacing));
+        const int visibleCols = tiles_.isEmpty() ? cols : qMin(cols, static_cast<int>(tiles_.size()));
+        const int contentWidth = visibleCols * tileWidth + qMax(0, visibleCols - 1) * gridSpacing;
+        const int sideMargin = qMax(gridMargin, (effectiveWidth - contentWidth) / 2);
+        grid_->setContentsMargins(sideMargin, gridMargin, sideMargin, gridMargin);
         if (!force && cols == columns_) {
             return;
         }
+        maxColumnsUsed_ = qMax(maxColumnsUsed_, cols);
         columns_ = cols;
         clearLayout();
-        for (int c = 0; c <= columns_; ++c) {
-            grid_->setColumnStretch(c, c == columns_ ? 1 : 0);
+        for (int c = 0; c <= maxColumnsUsed_; ++c) {
+            grid_->setColumnStretch(c, 0);
+            grid_->setColumnMinimumWidth(c, 0);
         }
         for (qsizetype i = 0; i < tiles_.size(); ++i) {
             const int row = static_cast<int>(i) / columns_;
             const int col = static_cast<int>(i) % columns_;
-            grid_->addWidget(tiles_[i], row, col, Qt::AlignTop | Qt::AlignLeft);
+            grid_->addWidget(tiles_[i], row, col, Qt::AlignTop | Qt::AlignHCenter);
         }
         const int totalRows = tiles_.isEmpty() ? 0 : (static_cast<int>(tiles_.size()) + columns_ - 1) / columns_;
+        for (int r = 0; r < totalRows; ++r) {
+            grid_->setRowStretch(r, 0);
+        }
         grid_->setRowStretch(totalRows, 1);
     }
 
     QGridLayout* grid_ = nullptr;
     QList<RoleTileWidget*> tiles_;
     int columns_ = 0;
+    int maxColumnsUsed_ = 0;
     int viewportWidth_ = 0;
 };
 
@@ -855,11 +867,13 @@ QString rawRoleName(const RoleEntry& entry)
 
 RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& context, QWidget* parent)
 {
-    RoleDropDialog dialog(parent);
+    Q_UNUSED(parent);
+    RoleDropDialog dialog(nullptr);
+    dialog.setWindowModality(Qt::NonModal);
     dialog.setWindowTitle(QStringLiteral("角色库"));
     dialog.setAcceptDrops(true);
     dialog.resize(888, 630);
-    dialog.setMinimumSize(660, 460);
+    dialog.setMinimumSize(490, 440);
 
     RoleLibraryChoice choice;
     choice.multiPetEnabled = context.multiPetEnabled || context.activeRoles.size() > 1;
@@ -867,10 +881,6 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
         if (!id.isEmpty() && id != RoleLibrary::builtInId() && !choice.activeRoles.contains(id)) {
             choice.activeRoles.append(id);
         }
-    }
-    if (choice.activeRoles.isEmpty() && !context.preferredRole.isEmpty()
-        && context.preferredRole != RoleLibrary::builtInId()) {
-        choice.activeRoles.append(context.preferredRole);
     }
 
     auto* root = new QVBoxLayout(&dialog);
@@ -958,6 +968,11 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     hintLabel->setForegroundRole(QPalette::PlaceholderText);
     footerRow->addWidget(hintLabel, 1);
 
+    auto* clearAllButton = new ToolbarPillButton(QStringLiteral("全部收起"), false, footerWidget);
+    clearAllButton->setObjectName(QStringLiteral("clearAllActiveRoles"));
+    clearAllButton->setToolTip(QStringLiteral("取消展示当前桌面上的所有桌宠（角色仍保留在角色库中）"));
+    footerRow->addWidget(clearAllButton);
+
     auto* doneButton = new ToolbarPillButton(QStringLiteral("完成"), true, footerWidget);
     doneButton->setMinimumWidth(84);
     QObject::connect(doneButton, &QPushButton::clicked, &dialog, &QDialog::accept);
@@ -978,14 +993,27 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
         for (auto* tile : tiles) {
             tile->updateSelectionState(choice.activeRoles.contains(tile->roleId()), choice.multiPetEnabled);
         }
+        clearAllButton->setEnabled(!choice.activeRoles.isEmpty());
         if (tiles.isEmpty()) {
             statusLabel->setText(QStringLiteral("暂无角色 · 点击右上角添加素材或直接拖入 GIF / PNG / .gifpet"));
+        } else if (choice.activeRoles.isEmpty()) {
+            statusLabel->setText(QStringLiteral("共 %1 个角色  ·  当前桌面未展示桌宠").arg(tiles.size()));
         } else {
             statusLabel->setText(QStringLiteral("共 %1 个角色  ·  桌面展示中 %2 个")
                                      .arg(tiles.size())
                                      .arg(choice.activeRoles.size()));
         }
     };
+
+    QObject::connect(clearAllButton, &QPushButton::clicked, &dialog, [&] {
+        if (choice.activeRoles.isEmpty()) {
+            return;
+        }
+        choice.activeRoles.clear();
+        preferredPrimary.clear();
+        syncTileStates();
+        notifySelection();
+    });
 
     const auto markChanged = [&](const QString& roleId) {
         if (!choice.changed.contains(roleId)) {
@@ -1130,13 +1158,9 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
         }
         if (choice.multiPetEnabled) {
             if (choice.activeRoles.contains(roleId)) {
-                if (choice.activeRoles.size() <= 1) {
-                    hintLabel->setText(QStringLiteral("桌面至少保留 1 个角色；如需临时隐藏全部桌宠，可使用菜单中的「隐藏桌宠」。"));
-                    return;
-                }
                 choice.activeRoles.removeAll(roleId);
                 if (preferredPrimary == roleId) {
-                    preferredPrimary = choice.activeRoles.constFirst();
+                    preferredPrimary = choice.activeRoles.isEmpty() ? QString{} : choice.activeRoles.constFirst();
                 }
             } else {
                 choice.activeRoles.append(roleId);
@@ -1144,10 +1168,12 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
             }
         } else {
             if (choice.activeRoles.size() == 1 && choice.activeRoles.constFirst() == roleId) {
-                return;
+                choice.activeRoles.clear();
+                preferredPrimary.clear();
+            } else {
+                choice.activeRoles = {roleId};
+                preferredPrimary = roleId;
             }
-            choice.activeRoles = {roleId};
-            preferredPrimary = roleId;
         }
         syncTileStates();
         notifySelection();
@@ -1166,9 +1192,6 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
             validIds.append(entry.id);
         }
         choice.activeRoles.removeIf([&](const QString& id) { return !validIds.contains(id); });
-        if (choice.activeRoles.isEmpty() && !validIds.isEmpty()) {
-            choice.activeRoles.append(validIds.constFirst());
-        }
 
         ++loadGeneration;
         hydrationQueue.clear();
@@ -1190,7 +1213,6 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                 if (choice.multiPetEnabled) {
                     auto* toggleAct = menu.addAction(active ? QStringLiteral("从桌面收起此桌宠")
                                                             : QStringLiteral("在桌面展示此桌宠"));
-                    toggleAct->setEnabled(!active || choice.activeRoles.size() > 1);
                     QObject::connect(toggleAct, &QAction::triggered, &dialog, [&, id] {
                         toggleRoleOnDesktop(id, false);
                     });
@@ -1202,9 +1224,8 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                         notifySelection();
                     });
                 } else {
-                    auto* switchAct = menu.addAction(active ? QStringLiteral("当前已在桌面展示")
+                    auto* switchAct = menu.addAction(active ? QStringLiteral("从桌面收起此桌宠")
                                                             : QStringLiteral("切换为此桌宠"));
-                    switchAct->setEnabled(!active);
                     QObject::connect(switchAct, &QAction::triggered, &dialog, [&, id] {
                         toggleRoleOnDesktop(id, false);
                     });
@@ -1371,6 +1392,15 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
         canvas->relayoutForWidth(scroll->viewport()->width());
     });
 
-    dialog.exec();
+    QEventLoop loop;
+    QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
+    dialog.show();
+    dialog.raise();
+    dialog.activateWindow();
+    loop.exec();
+    ++loadGeneration;
+    hydrationQueue.clear();
+    galleryDecodePool()->waitForDone(500);
     return choice;
 }

@@ -2,8 +2,10 @@
 #include "pet_asset.h"
 
 #include <QApplication>
+#include <QBuffer>
 #include <QDragEnterEvent>
 #include <QHideEvent>
+#include <QImageReader>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -33,26 +35,112 @@ PetWindow::PetWindow()
         bounceProgress_ = value.toDouble();
         update();
     });
-
+    listenAckAnimation_.setDuration(220);
+    listenAckAnimation_.setStartValue(0.0);
+    listenAckAnimation_.setEndValue(1.0);
+    connect(&listenAckAnimation_, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+        listenAckProgress_ = value.toDouble();
+        update();
+    });
+    thinkingBreathTimer_.setInterval(33);
+    connect(&thinkingBreathTimer_, &QTimer::timeout, this, [this] {
+        thinkingBreathPhase_ += 0.095;
+        if (thinkingBreathPhase_ > 6.283185307179586) {
+            thinkingBreathPhase_ -= 6.283185307179586;
+        }
+        update();
+    });
 }
+
+namespace {
+QRect opaqueBounds(const QImage& img)
+{
+    if (img.isNull()) {
+        return {};
+    }
+    const QImage rgba = (img.format() == QImage::Format_ARGB32 || img.format() == QImage::Format_ARGB32_Premultiplied)
+        ? img
+        : img.convertToFormat(QImage::Format_ARGB32);
+    const int w = rgba.width();
+    const int h = rgba.height();
+    const int step = (qMax(w, h) > 320) ? 2 : 1;
+    int minX = w, minY = h, maxX = -1, maxY = -1;
+    for (int y = 0; y < h; y += step) {
+        const QRgb* line = reinterpret_cast<const QRgb*>(rgba.constScanLine(y));
+        for (int x = 0; x < w; x += step) {
+            if (qAlpha(line[x]) >= 18) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    if (maxX < minX || maxY < minY) {
+        return QRect(0, 0, w, h);
+    }
+    return QRect(minX, minY, qMin(w - minX, maxX - minX + step), qMin(h - minY, maxY - minY + step));
+}
+
+QRectF computeVisualNormRect(const QByteArray& sourceBytes, const QPixmap& firstFrame)
+{
+    const QImage firstImg = firstFrame.toImage();
+    if (firstImg.isNull()) {
+        return QRectF(0.0, 0.0, 1.0, 1.0);
+    }
+    const int baseW = qMax(1, firstImg.width());
+    const int baseH = qMax(1, firstImg.height());
+    QRect unionRect = opaqueBounds(firstImg);
+    if (!sourceBytes.isEmpty()) {
+        QBuffer buf;
+        buf.setData(sourceBytes);
+        if (buf.open(QIODevice::ReadOnly)) {
+            QImageReader reader(&buf);
+            const int count = reader.imageCount();
+            if (count > 1) {
+                const int samples = qMin(8, count);
+                const int stride = qMax(1, count / samples);
+                for (int i = 0; i < count; i += stride) {
+                    if (reader.jumpToImage(i)) {
+                        const QImage frame = reader.read();
+                        if (!frame.isNull() && frame.size() == firstImg.size()) {
+                            unionRect = unionRect.united(opaqueBounds(frame));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (unionRect.isEmpty()) {
+        return QRectF(0.0, 0.0, 1.0, 1.0);
+    }
+    const double nx = qBound(0.0, double(unionRect.left()) / baseW, 0.92);
+    const double ny = qBound(0.0, double(unionRect.top()) / baseH, 0.92);
+    const double nw = qBound(0.08, double(unionRect.width()) / baseW, 1.0 - nx);
+    const double nh = qBound(0.08, double(unionRect.height()) / baseH, 1.0 - ny);
+    return QRectF(nx, ny, nw, nh);
+}
+} // namespace
 
 void PetWindow::setAsset(PetAsset asset, int scalePercent)
 {
     clearAction();
     bounceAnimation_.stop();
     bounceProgress_ = 1;
+    listenAckAnimation_.stop();
+    listenAckProgress_ = 1;
+    setThinkingBreath(false);
+    const QByteArray sourceBytes = asset.source;
     movie_ = std::move(asset.movie);
     firstFrame_ = std::move(asset.firstFrame);
     cachedIdleScaled_ = {};
     cachedIdlePixelSize_ = {};
     cachedIdleFrameNumber_ = -2;
     movieStarted_ = false;
-    baseSize_ = firstFrame_.deviceIndependentSize().toSize();
-    if (baseSize_.width() > 360 || baseSize_.height() > 360) {
-        baseSize_.scale(360, 360, Qt::KeepAspectRatio);
-    }
-    baseSize_ = baseSize_.expandedTo(QSize(1, 1));
-    setScalePercent(scalePercent);
+    rawAssetSize_ = firstFrame_.deviceIndependentSize().toSize().expandedTo(QSize(1, 1));
+    visualNormRect_ = computeVisualNormRect(sourceBytes, firstFrame_);
+    scalePercent_ = qBound(50, scalePercent, 200);
+    recomputeBaseSize(false);
     if (movie_) {
         connect(movie_.get(), &QMovie::frameChanged, this, [this] { update(); });
         if (isVisible()) {
@@ -62,10 +150,91 @@ void PetWindow::setAsset(PetAsset asset, int scalePercent)
     update();
 }
 
+void PetWindow::recomputeBaseSize(bool preserveFootAnchor)
+{
+    const QPointF oldAnchor = preserveFootAnchor ? visualAnchorGlobal() : QPointF{};
+    QSize nextBase = rawAssetSize_.isValid() && !rawAssetSize_.isEmpty() ? rawAssetSize_ : QSize(160, 160);
+    if (normalizeVisualSize_) {
+        const double bodyW = qMax(16.0, nextBase.width() * visualNormRect_.width());
+        const double bodyH = qMax(16.0, nextBase.height() * visualNormRect_.height());
+        const double bodyMax = qMax(bodyW, bodyH);
+        const double factor = qBound(0.30, double(targetVisualSizePx_) / bodyMax, 2.40);
+        nextBase = QSize(qMax(1, qRound(nextBase.width() * factor)),
+                         qMax(1, qRound(nextBase.height() * factor)));
+        if (nextBase.width() > 440 || nextBase.height() > 440) {
+            nextBase.scale(440, 440, Qt::KeepAspectRatio);
+        }
+    } else if (nextBase.width() > 360 || nextBase.height() > 360) {
+        nextBase.scale(360, 360, Qt::KeepAspectRatio);
+    }
+    baseSize_ = nextBase.expandedTo(QSize(1, 1));
+    cachedIdleScaled_ = {};
+    cachedIdlePixelSize_ = {};
+    if (preserveFootAnchor) {
+        const QSize nextDisplay = (baseSize_ * (scalePercent_ / 100.0)).expandedTo(QSize(1, 1));
+        const QRectF nextVis(visualNormRect_.x() * nextDisplay.width(),
+                             visualNormRect_.y() * nextDisplay.height(),
+                             visualNormRect_.width() * nextDisplay.width(),
+                             visualNormRect_.height() * nextDisplay.height());
+        const QPointF nextAnchorOffset(nextVis.center().x(), nextVis.bottom() - nextVis.height() * 0.12);
+        placeAt((oldAnchor - nextAnchorOffset).toPoint());
+    } else {
+        placeAt(pos());
+    }
+}
+
+void PetWindow::setVisualSizeNormalization(bool enabled, int targetVisualPx)
+{
+    const int clamped = qBound(100, targetVisualPx, 280);
+    if (normalizeVisualSize_ == enabled && targetVisualSizePx_ == clamped) {
+        return;
+    }
+    normalizeVisualSize_ = enabled;
+    targetVisualSizePx_ = clamped;
+    if (!firstFrame_.isNull()) {
+        recomputeBaseSize(true);
+    }
+}
+
+QRectF PetWindow::visualRectInWindow() const
+{
+    return QRectF(visualNormRect_.x() * width(),
+                  visualNormRect_.y() * height(),
+                  qMax(16.0, visualNormRect_.width() * width()),
+                  qMax(16.0, visualNormRect_.height() * height()));
+}
+
+QSizeF PetWindow::visualSize() const
+{
+    return visualRectInWindow().size();
+}
+
+QPointF PetWindow::visualAnchorOffset() const
+{
+    const QRectF vis = visualRectInWindow();
+    return QPointF(vis.center().x(), vis.bottom() - vis.height() * 0.12);
+}
+
+QPointF PetWindow::visualCenterOffset() const
+{
+    return visualRectInWindow().center();
+}
+
 void PetWindow::setScalePercent(int scalePercent)
 {
+    const QPointF oldAnchor = visualAnchorGlobal();
     scalePercent_ = qBound(50, scalePercent, 200);
-    placeAt(pos());
+    if (!firstFrame_.isNull()) {
+        const QSize nextDisplay = (baseSize_ * (scalePercent_ / 100.0)).expandedTo(QSize(1, 1));
+        const QRectF nextVis(visualNormRect_.x() * nextDisplay.width(),
+                             visualNormRect_.y() * nextDisplay.height(),
+                             visualNormRect_.width() * nextDisplay.width(),
+                             visualNormRect_.height() * nextDisplay.height());
+        const QPointF nextAnchorOffset(nextVis.center().x(), nextVis.bottom() - nextVis.height() * 0.12);
+        placeAt((oldAnchor - nextAnchorOffset).toPoint());
+    } else {
+        placeAt(pos());
+    }
 }
 
 int PetWindow::scalePercent() const
@@ -88,7 +257,9 @@ bool PetWindow::applyZoomKey(const QKeyEvent& event)
 
 void PetWindow::keyPressEvent(QKeyEvent* event)
 {
-    if (applyZoomKey(*event)) {
+    if (keyPressed && keyPressed(*event)) {
+        event->accept();
+    } else if (!keyPressed && applyZoomKey(*event)) {
         event->accept();
     } else {
         QWidget::keyPressEvent(event);
@@ -236,6 +407,32 @@ void PetWindow::playBounce()
     bounceAnimation_.start();
 }
 
+void PetWindow::playListenAck()
+{
+    if (!isVisible()) {
+        return;
+    }
+    listenAckAnimation_.stop();
+    listenAckProgress_ = 0.0;
+    listenAckAnimation_.start();
+}
+
+void PetWindow::setThinkingBreath(bool active)
+{
+    if (thinkingBreathActive_ == active) {
+        return;
+    }
+    thinkingBreathActive_ = active;
+    if (active && isVisible()) {
+        thinkingBreathPhase_ = 0.0;
+        thinkingBreathTimer_.start();
+    } else {
+        thinkingBreathTimer_.stop();
+        thinkingBreathPhase_ = 0.0;
+    }
+    update();
+}
+
 void PetWindow::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
@@ -244,18 +441,26 @@ void PetWindow::paintEvent(QPaintEvent*)
     const bool hasTransitPose = !qFuzzyIsNull(transitLean_)
         || !qFuzzyCompare(transitScaleX_, 1.0)
         || !qFuzzyCompare(transitScaleY_, 1.0);
-    if (!qFuzzyIsNull(aimLean_) || bounceProgress_ < 1 || hasTransitPose) {
+    const bool hasListenMotion = listenAckProgress_ < 1.0 || thinkingBreathActive_;
+    if (!qFuzzyIsNull(aimLean_) || bounceProgress_ < 1 || hasTransitPose || hasListenMotion) {
         painter.fillRect(rect(), Qt::transparent);
-        const QPointF pivot = hasTransitPose
-            ? QPointF(rect().center().x(), rect().bottom() - height() * 0.12)
+        const QPointF pivot = (hasTransitPose || hasListenMotion)
+            ? QPointF(rect().center().x(), rect().bottom() - height() * 0.10)
             : QPointF(rect().center());
         const double pulse = bounceProgress_ < 1 ? std::sin(bounceProgress_ * 3.141592653589793) : 0.0;
-        const double tilt = aimLean_ + transitLean_ + pulse * 12 * std::sin(bounceProgress_ * 8);
-        painter.translate(pivot + QPointF(2 * pulse, -qMin(12.0, height() * .08) * pulse));
+        const double ackPulse = listenAckProgress_ < 1 ? std::sin(listenAckProgress_ * 3.141592653589793) : 0.0;
+        const double breathWave = thinkingBreathActive_ ? std::sin(thinkingBreathPhase_) : 0.0;
+        const double tilt = aimLean_ + transitLean_ + pulse * 12 * std::sin(bounceProgress_ * 8)
+            + ackPulse * 2.6 + breathWave * 1.1;
+        const double liftY = -qMin(12.0, height() * .08) * pulse - qMin(5.0, height() * .032) * ackPulse;
+        painter.translate(pivot + QPointF(2 * pulse, liftY));
         painter.rotate(tilt);
-        const double maxAxisScale = qMax(1.0, qMax(double(transitScaleX_), double(transitScaleY_)));
+        const double breathScaleY = 1.0 + breathWave * 0.016 + ackPulse * 0.022;
+        const double breathScaleX = 1.0 - breathWave * 0.008 - ackPulse * 0.010;
+        const double maxAxisScale = qMax(1.0, qMax(double(transitScaleX_) * breathScaleX, double(transitScaleY_) * breathScaleY));
         const double clearance = (1 - .006 * qAbs(tilt)) / maxAxisScale;
-        painter.scale(clearance * transitScaleX_, clearance * transitScaleY_ * (1 - pulse * .035));
+        painter.scale(clearance * transitScaleX_ * breathScaleX,
+                      clearance * transitScaleY_ * breathScaleY * (1 - pulse * .035));
         painter.translate(-pivot);
     }
     if (!actionFrame_.isNull()) {
@@ -275,6 +480,8 @@ void PetWindow::paintEvent(QPaintEvent*)
         if (!source.isNull()) {
             if (source.size() == targetPixels) {
                 cachedIdleScaled_ = source;
+            } else if (source.size() != firstFrame_.size() && !firstFrame_.isNull()) {
+                cachedIdleScaled_ = source.scaled(targetPixels, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             } else {
                 cachedIdleScaled_ = source.scaled(targetPixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             }
@@ -284,7 +491,15 @@ void PetWindow::paintEvent(QPaintEvent*)
         }
     }
     if (!cachedIdleScaled_.isNull()) {
-        painter.drawPixmap(rect(), cachedIdleScaled_);
+        const QSize drawSize = cachedIdleScaled_.deviceIndependentSize().toSize();
+        if (drawSize != size()) {
+            painter.fillRect(rect(), Qt::transparent);
+            painter.drawPixmap(QRect((width() - drawSize.width()) / 2, height() - drawSize.height(),
+                                     drawSize.width(), drawSize.height()),
+                               cachedIdleScaled_);
+        } else {
+            painter.drawPixmap(rect(), cachedIdleScaled_);
+        }
     }
 }
 
@@ -387,6 +602,11 @@ void PetWindow::hideEvent(QHideEvent* event)
     transitScaleY_ = 1.0;
     bounceAnimation_.stop();
     bounceProgress_ = 1;
+    listenAckAnimation_.stop();
+    listenAckProgress_ = 1;
+    thinkingBreathTimer_.stop();
+    thinkingBreathActive_ = false;
+    thinkingBreathPhase_ = 0;
     if (wasDragging && dragStateChanged) {
         dragStateChanged(false);
     }
@@ -425,10 +645,15 @@ void PetWindow::mouseMoveEvent(QMouseEvent* event)
             if (started && dragStateChanged) {
                 dragStateChanged(true);
             }
+            const QPoint before = pos();
             if (primaryOnly_) {
                 placeAt(target);
             } else {
                 move(target);
+            }
+            const QPoint delta = pos() - before;
+            if (!delta.isNull() && draggedBy) {
+                draggedBy(delta);
             }
         }
         event->accept();

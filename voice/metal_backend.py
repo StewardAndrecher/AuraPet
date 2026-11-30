@@ -52,7 +52,7 @@ class MetalQwen:
         pcm = np.pad(pcm, (0, SAMPLE_RATE // 5))
         reference = self.runtime.extract_voice_ref(pcm)
         self.references[key] = reference
-        if len(self.references) > 8:
+        if len(self.references) > 24:
             self.references.popitem(last=False)
         return reference
 

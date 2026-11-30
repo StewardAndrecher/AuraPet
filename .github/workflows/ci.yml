@@ -1,0 +1,45 @@
+name: AuraPet CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  secret-scan:
+    name: Secret & Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for accidentally committed API keys or private tokens
+        run: |
+          if grep -rnE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' \
+            --exclude-dir=.git --exclude-dir=build --exclude-dir=tests --exclude='app_diagnostics.cpp' .; then
+            echo "Potential secret detected in repository!"
+            exit 1
+          fi
+
+  macos-build-test:
+    name: macOS arm64 Build & Regressions
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install cmake ninja qt@6 libavif libarchive
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6);$(brew --prefix libavif);$(brew --prefix libarchive)"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run regression suites
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./build/aurapet_regressions --rhythm-smoke
+          ./build/aurapet_regressions --cocoa-layer-smoke
+          ./build/aurapet_regressions --speech-smoke
+          ./build/aurapet_regressions --engineering-smoke
+          ctest --test-dir build --output-on-failure

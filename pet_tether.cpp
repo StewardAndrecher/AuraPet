@@ -392,7 +392,11 @@ bool PetTether::eventFilter(QObject* watched, QEvent* event)
             }
             const QPointF landing = movement_.landingPoint(mouse->globalPosition());
             view_->finish(landing);
-            movement_.moveTo(landing);
+            if (targetChosen) {
+                targetChosen(landing);
+            } else {
+                movement_.moveTo(landing);
+            }
         } else if (previous == Gesture::Pending) {
             movement_.cancelTargeting();
             if (menuRequested) {

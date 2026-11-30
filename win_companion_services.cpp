@@ -94,8 +94,11 @@ void activateAppForPopup(QWidget& owner)
     owner.activateWindow();
 }
 
-void preparePopupWindow(QWidget& popup)
+void preparePopupWindow(QWidget& popup, bool makeKey)
 {
+    if (!makeKey) {
+        return;
+    }
 #ifdef Q_OS_WIN
     if (const WId wid = popup.winId()) {
         SetForegroundWindow(reinterpret_cast<HWND>(wid));

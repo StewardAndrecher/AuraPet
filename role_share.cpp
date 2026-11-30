@@ -301,7 +301,8 @@ QString RoleLibrary::matchingPackage(const QString& packageId, QString& error) c
     return exec(query, error) && query.next() ? query.value(0).toString() : QString{};
 }
 
-QString RoleLibrary::importPackage(const RolePackage& package, const QString& replace, QString& error)
+QString RoleLibrary::importPackage(const RolePackage& package, const QString& replace, QString& error,
+                                   bool includeChatHistory)
 {
     if (!database_.transaction()) {
         error = database_.lastError().text();
@@ -342,6 +343,40 @@ QString RoleLibrary::importPackage(const RolePackage& package, const QString& re
         origin.addBindValue(id);
         origin.addBindValue(package.id);
         ok = exec(origin, error);
+    }
+    if (ok && includeChatHistory && !package.chatHistory.isEmpty()) {
+        QSqlQuery insertWithTime(database_);
+        insertWithTime.prepare(QStringLiteral(
+            "INSERT INTO chat_messages (role_id, speaker, text, created_at, proactive) VALUES (?, ?, ?, ?, ?)"));
+        QSqlQuery insertDefaultTime(database_);
+        insertDefaultTime.prepare(QStringLiteral(
+            "INSERT INTO chat_messages (role_id, speaker, text, proactive) VALUES (?, ?, ?, ?)"));
+        for (const auto& msg : package.chatHistory) {
+            if ((msg.speaker != QStringLiteral("user") && msg.speaker != QStringLiteral("assistant"))
+                || msg.text.trimmed().isEmpty()) {
+                continue;
+            }
+            if (!msg.createdAt.trimmed().isEmpty()) {
+                insertWithTime.bindValue(0, id);
+                insertWithTime.bindValue(1, msg.speaker);
+                insertWithTime.bindValue(2, msg.text);
+                insertWithTime.bindValue(3, msg.createdAt);
+                insertWithTime.bindValue(4, msg.proactive ? 1 : 0);
+                if (!exec(insertWithTime, error)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                insertDefaultTime.bindValue(0, id);
+                insertDefaultTime.bindValue(1, msg.speaker);
+                insertDefaultTime.bindValue(2, msg.text);
+                insertDefaultTime.bindValue(3, msg.proactive ? 1 : 0);
+                if (!exec(insertDefaultTime, error)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
     }
     return finish(database_, ok, error) ? id : QString{};
 }

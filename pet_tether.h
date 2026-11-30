@@ -20,6 +20,7 @@ public:
     std::function<void(QPoint)> menuRequested;
     std::function<void()> aimingStarted;
     std::function<void(bool)> aimingChanged;
+    std::function<void(const QPointF&)> targetChosen;
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

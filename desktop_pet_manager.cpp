@@ -1,7 +1,9 @@
 #include "desktop_pet_manager.h"
 #include "action_editor.h"
 #include "background_task.h"
+#include "behavior_tuning_dialog.h"
 #include "focus_session.h"
+#include "preferences_dialog.h"
 #include "pet_asset.h"
 #include "role_actions.h"
 #include "role_library_dialog.h"
@@ -18,23 +20,37 @@
 #endif
 
 #include <QAbstractButton>
+#include <QAbstractSpinBox>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QKeyEvent>
+#include <QKeySequenceEdit>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QJsonDocument>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLinearGradient>
 #include <QMessageBox>
+#include <QMetaObject>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPainter>
+#include <QtConcurrentRun>
 #include <QPainterPath>
 #include <QPointer>
 #include <QProxyStyle>
@@ -44,6 +60,7 @@
 #include <QScreen>
 #include <QSignalBlocker>
 #include <QStyleOption>
+#include <QThreadPool>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -276,6 +293,23 @@ public:
         }
         return QProxyStyle::pixelMetric(metric, option, widget);
     }
+
+    int styleHint(StyleHint hint, const QStyleOption* option = nullptr,
+                  const QWidget* widget = nullptr, QStyleHintReturn* returnData = nullptr) const override
+    {
+        switch (hint) {
+        case SH_Menu_SubMenuSloppyCloseTimeout:
+            return 90;
+        case SH_Menu_SubMenuSloppySelectOtherActions:
+            return 1;
+        case SH_Menu_SubMenuResetWhenReenteringParent:
+            return 1;
+        case SH_Menu_SubMenuPopupDelay:
+            return 85;
+        default:
+            return QProxyStyle::styleHint(hint, option, widget, returnData);
+        }
+    }
 };
 
 AuraMenuStyle* sharedMenuStyle()
@@ -361,11 +395,11 @@ void assignMenuGlyph(QAction* action, MenuGlyph glyph)
     action->setIcon(menuGlyphIcon(glyph));
 }
 
-void applyAuraMenuTheme(QMenu& menu)
+void applyAuraMenuTheme(QMenu& menu, bool isSubmenu = false)
 {
     menu.setStyle(sharedMenuStyle());
     menu.setMouseTracking(true);
-    const auto sync = [&menu] {
+    const auto sync = [&menu, isSubmenu] {
         const bool dark = isDarkUi(QApplication::palette());
         const QVariant prev = menu.property("auraLastDark");
         if (!prev.isValid() || prev.toBool() != dark) {
@@ -379,9 +413,9 @@ void applyAuraMenuTheme(QMenu& menu)
                 }
             }
         }
-        QTimer::singleShot(0, &menu, [&menu] {
+        QTimer::singleShot(0, &menu, [&menu, isSubmenu] {
             if (menu.isVisible()) {
-                preparePopupWindow(menu);
+                preparePopupWindow(menu, !isSubmenu);
             }
         });
     };
@@ -389,7 +423,7 @@ void applyAuraMenuTheme(QMenu& menu)
     QObject::connect(&menu, &QMenu::aboutToShow, &menu, sync);
     for (QAction* act : menu.actions()) {
         if (auto* sub = act->menu()) {
-            applyAuraMenuTheme(*sub);
+            applyAuraMenuTheme(*sub, true);
         }
     }
 }
@@ -803,6 +837,13 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 {
     window_.setPrimaryOnly(manager_.stored().primaryScreenOnly());
     window_.layoutChanged = [this] { saveState(); };
+    window_.draggedBy = [this](const QPoint& delta) {
+        manager_.onFormationMemberDragged(roleId_, delta);
+    };
+    window_.keyPressed = [this](const QKeyEvent& event) {
+        const auto matched = matchPetKeyEvent(manager_.stored().native(), event);
+        return matched ? handleAction(*matched) : false;
+    };
     window_.importFile = [this](const QString& path) { manager_.enqueueImport(path, true); };
 
 #ifdef Q_OS_MACOS
@@ -822,18 +863,48 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
             [this] {
                 companionEvents_.interacted(QDateTime::currentDateTime());
                 manager_.recordInteraction();
+                manager_.onUserChatStarted(roleId_);
+                window_.playListenAck();
+                manager_.publishSocialAd(AdKind::UserChat, roleId_, QPointF(window_.frameGeometry().center()),
+                                         320.0, 2, 7000);
             });
+    connect(&chatOverlay_, &PetChatOverlay::waitingStateChanged, &window_,
+            [this](bool waiting) {
+                window_.setThinkingBreath(waiting);
+            });
+    connect(&chat_, &ChatSession::replyFinished, &window_,
+            [this](const QString& text, const QString& error) {
+                if (pendingBanterCallback_) {
+                    auto cb = std::exchange(pendingBanterCallback_, {});
+                    cb(error.isEmpty() ? text : QString{});
+                }
+            });
+    movement_.softSeparationHook = [this](const QPointF& selfCenter) -> QPointF {
+        if (manager_.petCount() < 2 || !manager_.multiPetFlockEnabled() || effectiveRhythm_ == EffectiveRhythm::Focus) {
+            return {};
+        }
+        const double r = personalityTraits(personality_).personalSpacePx;
+        return DesktopSpatialPlanner::computeSoftSeparation(
+            selfCenter, r, manager_.blackboard().slotsMap(), manager_.blackboard().exclusionRects(), roleId_);
+    };
     connect(&chatOverlay_, &PetChatOverlay::activityChanged, &movement_, &RandomMovement::setSuspended);
     connect(&chatOverlay_, &PetChatOverlay::activityMeterVisibilityChanged, &activityMeter_, &ActivityMeter::setRevealed);
     window_.dragStateChanged = [this](bool dragging) {
         chatOverlay_.setDragging(dragging);
         activityMeter_.setSuppressed(dragging);
+        if (!dragging) {
+            manager_.onFormationMemberDragFinished(roleId_);
+        }
     };
     tether_.aimingChanged = [this](bool aiming) {
         chatOverlay_.setAiming(aiming);
         activityMeter_.setSuppressed(aiming || window_.isDragging());
     };
+    tether_.targetChosen = [this](const QPointF& landingCenter) {
+        manager_.onFormationMemberTethered(roleId_, landingCenter);
+    };
     setActivityMeterEnabled(manager_.showActivityMeter());
+    syncChatFeedbackPreferences();
 
     window_.clickRequested = [this] {
 #ifdef Q_OS_MACOS
@@ -847,22 +918,7 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 
     connect(&chat_, &ChatSession::proactiveFailed, &window_, [this] {
         if (!manager_.focus().quiet() && window_.isVisible()) {
-            QString err;
-            const auto share = manager_.library().shareFor(roleId_, err, false);
-            auto choices = randomSpeechChoices(share);
-            while (!choices.isEmpty()) {
-                const auto pick = speechDraw_.take(roleId_, choices);
-                if (pick.recording.isEmpty()) {
-                    chatOverlay_.sayRandom(pick.text);
-                    break;
-                }
-                const auto audio = manager_.library().roleRecording(roleId_, pick.recording, err);
-                if (!audio.isEmpty() && recordingDigest(audio) == pick.digest) {
-                    chatOverlay_.sayRandom(pick.text, audio);
-                    break;
-                }
-                choices.removeIf([&](const RandomSpeechChoice& item) { return item.id == pick.id; });
-            }
+            playRandomSpeechFromShareAsync(cachedShareMeta_);
         }
     });
 
@@ -878,23 +934,8 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
         if (chat_.busy() || roleId_.isEmpty()) {
             return;
         }
-        QString err;
-        const auto share = manager_.library().shareFor(roleId_, err, false);
-        if (!randomSpeechConfig(share.behavior).withAi || !chat_.speak()) {
-            auto choices = randomSpeechChoices(share);
-            while (!choices.isEmpty()) {
-                const auto pick = speechDraw_.take(roleId_, choices);
-                if (pick.recording.isEmpty()) {
-                    chatOverlay_.sayRandom(pick.text);
-                    break;
-                }
-                const auto audio = manager_.library().roleRecording(roleId_, pick.recording, err);
-                if (!audio.isEmpty() && recordingDigest(audio) == pick.digest) {
-                    chatOverlay_.sayRandom(pick.text, audio);
-                    break;
-                }
-                choices.removeIf([&](const RandomSpeechChoice& item) { return item.id == pick.id; });
-            }
+        if (!randomSpeechConfig(cachedShareMeta_.behavior).withAi || !chat_.speak()) {
+            playRandomSpeechFromShareAsync(cachedShareMeta_);
         }
     };
 
@@ -908,6 +949,7 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 
 PetInstance::~PetInstance()
 {
+    manager_.blackboard().removeSlot(roleId_);
 #ifdef Q_OS_MACOS
     manager_.windowLayers().unregisterPet(window_);
 #endif
@@ -949,8 +991,37 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
     window_.setWindowTitle(QStringLiteral("AuraPet · %1").arg(roleName_));
 
     QString shareErr;
-    const auto share = manager_.library().shareFor(roleId_, shareErr, false);
+    auto share = manager_.library().shareFor(roleId_, shareErr, false);
+    if (shareErr.isEmpty() && !share.corpusTexts.isEmpty()) {
+        bool missingRef = false;
+        for (const auto& tag : {QStringLiteral("zh"), QStringLiteral("ja"), QStringLiteral("en")}) {
+            if (share.voices.contains(tag)) {
+                continue;
+            }
+            const QString prefix = QStringLiteral("voice/corpus/%1/").arg(tag);
+            for (auto it = share.corpusTexts.constBegin(); it != share.corpusTexts.constEnd(); ++it) {
+                if (it.key().startsWith(prefix) && !it.value().toString().trimmed().isEmpty()) {
+                    missingRef = true;
+                    break;
+                }
+            }
+            if (missingRef) {
+                break;
+            }
+        }
+        if (missingRef) {
+            QString fullErr;
+            auto fullShare = manager_.library().shareFor(roleId_, fullErr, true);
+            if (fullErr.isEmpty() && ensureRoleReferenceVoices(fullShare)
+                && manager_.library().saveShare(roleId_, fullShare, fullErr)) {
+                share.voices = fullShare.voices;
+            }
+        }
+    }
+    cachedShareMeta_ = share;
     roleBehavior_ = share.behavior;
+    roleCard_ = share.card;
+    personality_ = manager_.stored().personality(roleId_, inferPersonalityPreset(roleName_, roleCard_));
     companionEvents_.setRole(roleId_, roleBehavior_, QDateTime::currentDateTime());
 
     companionMode_ = manager_.stored().companionMode(roleId_, roleBehavior_.value(QStringLiteral("kibble")).toString());
@@ -960,13 +1031,40 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
     activityMeter_.setActivity(movement_.activity());
 
     roaming_ = manager_.stored().roaming(roleId_, roleBehavior_.value(QStringLiteral("randomMovement")));
-    movement_.setEnabled(roaming_);
+    lockedInPlace_ = manager_.stored().native().value(QStringLiteral("pet/roles/%1/lockedInPlace").arg(roleId_), false).toBool();
+    movement_.setTuning(manager_.behaviorTuning());
+    movement_.setEnabled(roaming_ && !lockedInPlace_);
 
     chatOverlay_.reset();
+    syncChatFeedbackPreferences();
     chat_.setRole(roleId_, true);
-    voice_.setPackagedVoices(roleId_, share.voices);
+    voice_.setPackagedVoices(roleId_, share.voices, share.card.value(QStringLiteral("voice")).toObject());
+    if (!share.voices.isEmpty() && manager_.library().available()) {
+        const QDir refCacheDir(QFileInfo(manager_.library().databasePath()).dir().filePath(QStringLiteral("voice-cache/refs")));
+        if (QDir().mkpath(refCacheDir.absolutePath())) {
+            QMap<QString, QString> refFiles;
+            QString recErr;
+            for (auto it = share.voices.constBegin(); it != share.voices.constEnd(); ++it) {
+                const QString relPath = it.value().toObject().value(QStringLiteral("ref_audio")).toString();
+                if (relPath.isEmpty()) continue;
+                const QString dstPath = refCacheDir.filePath(roleId_ + u'-' + it.key() + QStringLiteral(".wav"));
+                const QByteArray wav = manager_.library().roleRecording(roleId_, relPath, recErr);
+                if (!wav.isEmpty()) {
+                    QFile out(dstPath);
+                    if (out.size() != wav.size() && out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        out.write(wav);
+                    }
+                    if (QFileInfo::exists(dstPath)) {
+                        refFiles.insert(it.key(), dstPath);
+                    }
+                }
+            }
+            voice_.setPackagedVoiceFiles(roleId_, refFiles);
+        }
+    }
 
     activityMeter_.setAsset(*asset);
+    window_.setVisualSizeNormalization(manager_.normalizeVisualSize(), manager_.targetVisualSizePx());
     window_.setAsset(std::move(*asset), manager_.stored().scale(roleId_));
 
     const bool hasPos = manager_.stored().hasSavedPosition(roleId_);
@@ -1005,12 +1103,67 @@ void PetInstance::refreshFromLibrary(bool reloadIdleAsset)
     window_.setWindowTitle(QStringLiteral("AuraPet · %1").arg(roleName_));
 
     QString shareErr;
-    const auto share = manager_.library().shareFor(roleId_, shareErr, false);
+    auto share = manager_.library().shareFor(roleId_, shareErr, false);
+    if (shareErr.isEmpty() && !share.corpusTexts.isEmpty()) {
+        bool missingRef = false;
+        for (const auto& tag : {QStringLiteral("zh"), QStringLiteral("ja"), QStringLiteral("en")}) {
+            if (share.voices.contains(tag)) {
+                continue;
+            }
+            const QString prefix = QStringLiteral("voice/corpus/%1/").arg(tag);
+            for (auto it = share.corpusTexts.constBegin(); it != share.corpusTexts.constEnd(); ++it) {
+                if (it.key().startsWith(prefix) && !it.value().toString().trimmed().isEmpty()) {
+                    missingRef = true;
+                    break;
+                }
+            }
+            if (missingRef) {
+                break;
+            }
+        }
+        if (missingRef) {
+            QString fullErr;
+            auto fullShare = manager_.library().shareFor(roleId_, fullErr, true);
+            if (fullErr.isEmpty() && ensureRoleReferenceVoices(fullShare)
+                && manager_.library().saveShare(roleId_, fullShare, fullErr)) {
+                share.voices = fullShare.voices;
+            }
+        }
+    }
+    cachedShareMeta_ = share;
+    cachedActions_.clear();
+    ++actionLoadGen_;
     roleBehavior_ = share.behavior;
+    roleCard_ = share.card;
+    personality_ = manager_.stored().personality(roleId_, inferPersonalityPreset(roleName_, roleCard_));
     companionEvents_.setRole(roleId_, roleBehavior_, QDateTime::currentDateTime());
 
+    syncChatFeedbackPreferences();
     chat_.setRole(roleId_, true);
-    voice_.setPackagedVoices(roleId_, share.voices);
+    voice_.setPackagedVoices(roleId_, share.voices, share.card.value(QStringLiteral("voice")).toObject());
+    if (!share.voices.isEmpty() && manager_.library().available()) {
+        const QDir refCacheDir(QFileInfo(manager_.library().databasePath()).dir().filePath(QStringLiteral("voice-cache/refs")));
+        if (QDir().mkpath(refCacheDir.absolutePath())) {
+            QMap<QString, QString> refFiles;
+            QString recErr;
+            for (auto it = share.voices.constBegin(); it != share.voices.constEnd(); ++it) {
+                const QString relPath = it.value().toObject().value(QStringLiteral("ref_audio")).toString();
+                if (relPath.isEmpty()) continue;
+                const QString dstPath = refCacheDir.filePath(roleId_ + u'-' + it.key() + QStringLiteral(".wav"));
+                const QByteArray wav = manager_.library().roleRecording(roleId_, relPath, recErr);
+                if (!wav.isEmpty()) {
+                    QFile out(dstPath);
+                    if (out.size() != wav.size() && out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        out.write(wav);
+                    }
+                    if (QFileInfo::exists(dstPath)) {
+                        refFiles.insert(it.key(), dstPath);
+                    }
+                }
+            }
+            voice_.setPackagedVoiceFiles(roleId_, refFiles);
+        }
+    }
 
     if (reloadIdleAsset) {
         QString assetErr;
@@ -1023,6 +1176,7 @@ void PetInstance::refreshFromLibrary(bool reloadIdleAsset)
             const QPoint currentPos = window_.pos();
             const int currentScale = window_.scalePercent();
             activityMeter_.setAsset(*asset);
+            window_.setVisualSizeNormalization(manager_.normalizeVisualSize(), manager_.targetVisualSizePx());
             window_.setAsset(std::move(*asset), currentScale);
             window_.placeAt(currentPos, false);
         }
@@ -1058,6 +1212,7 @@ void PetInstance::syncQuietMode()
         || (focusTimerActive && manager_.focusMotionPolicy() == FocusMotionPolicy::CompletelyStill);
     movement_.setQuietMode(freezeMotion);
     voice_.setQuiet(quiet);
+    chatOverlay_.setQuietMode(quiet);
     chat_.setVoiceFirst(voice_.available());
     chat_.setProactiveEnabled(!quiet);
     if (quiet) {
@@ -1158,6 +1313,7 @@ void PetInstance::cancelSpaceTransit(bool clampToBounds)
     }
     chatOverlay_.endSpaceTransit();
     movement_.finishSpaceTransit(window_.pos(), 1.2);
+    manager_.onPetSpaceTransitFinished(roleId_);
 }
 
 void PetInstance::tickSpaceTransit()
@@ -1187,6 +1343,7 @@ void PetInstance::tickSpaceTransit()
         chatOverlay_.endSpaceTransit();
         movement_.finishSpaceTransit(window_.pos(), 2.4);
         saveState(false);
+        manager_.onPetSpaceTransitFinished(roleId_);
     }
 }
 #endif
@@ -1217,17 +1374,197 @@ bool PetInstance::roaming() const
 void PetInstance::setRoaming(bool enabled)
 {
     roaming_ = enabled;
-    movement_.setEnabled(enabled);
+    movement_.setEnabled(enabled && !lockedInPlace_ && !formationHold_);
     manager_.stored().setRoaming(roleId_, enabled);
     if (quickControls_) {
         quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop_, clickThrough());
     }
 }
 
+void PetInstance::setFormationHold(bool hold)
+{
+    formationHold_ = hold;
+    movement_.setAnchor(window_.pos());
+    movement_.setEnabled(roaming_ && !lockedInPlace_ && !formationHold_);
+}
+
+void PetInstance::cancelFormationMotion()
+{
+    movement_.cancelDestination();
+    movement_.setAnchor(window_.pos());
+}
+
+void PetInstance::setLockedInPlace(bool locked, bool speakFeedback)
+{
+    if (lockedInPlace_ == locked) {
+        return;
+    }
+    lockedInPlace_ = locked;
+    manager_.stored().native().setValue(QStringLiteral("pet/roles/%1/lockedInPlace").arg(roleId_), locked);
+    manager_.stored().native().sync();
+    manager_.setLastInteractedRole(roleId_);
+    if (locked) {
+        movement_.cancelDestination();
+        movement_.setEnabled(false);
+        movement_.setAnchor(window_.pos());
+        if (speakFeedback && window_.isVisible() && !manager_.focus().quiet()) {
+            window_.playListenAck();
+            const QString line = (QRandomGenerator::global()->bounded(2) == 0)
+                ? QStringLiteral("我会在这好好待着。")
+                : QStringLiteral("我在这里等你。");
+            chatOverlay_.sayFixed(line);
+        }
+    } else {
+        movement_.setAnchor(window_.pos());
+        movement_.setEnabled(roaming_ && !formationHold_);
+        if (speakFeedback && window_.isVisible() && !manager_.focus().quiet()) {
+            window_.playBounce();
+            chatOverlay_.sayFixed(QStringLiteral("好呀，我又可以自由活动啦。"));
+        }
+    }
+}
+
+bool PetInstance::handleAction(PetActionId action)
+{
+    manager_.setLastInteractedRole(roleId_);
+    switch (action) {
+    case PetActionId::ToggleLockInPlace:
+        setLockedInPlace(!lockedInPlace_, true);
+        return true;
+    case PetActionId::ZoomIn:
+        resizePet(window_.scalePercent() + 10);
+        return true;
+    case PetActionId::ZoomOut:
+        resizePet(window_.scalePercent() - 10);
+        return true;
+    case PetActionId::ZoomReset:
+        resizePet(100);
+        return true;
+    case PetActionId::ToggleRoaming:
+        setRoaming(!roaming_);
+        return true;
+    case PetActionId::CycleFormation:
+        manager_.cycleFormation(roleId_);
+        return true;
+    case PetActionId::PlayHappy:
+        playRoleAction(ActionSlot::Happy, false, [this] { window_.playBounce(); });
+        return true;
+    case PetActionId::PlaySleepy:
+        playRoleAction(ActionSlot::Sleepy, false, [this] { window_.playListenAck(); });
+        return true;
+    case PetActionId::OpenChat:
+        if (window_.clickRequested) {
+            window_.clickRequested();
+        }
+        return true;
+    }
+    return false;
+}
+
 void PetInstance::setActivityMeterEnabled(bool enabled)
 {
     activityMeter_.setDisplayEnabled(enabled);
     chatOverlay_.setActivityMeterEnabled(enabled);
+}
+
+void PetInstance::syncChatFeedbackPreferences()
+{
+    chatOverlay_.setRoleWaitCueEnabled(manager_.chatRoleWaitCue());
+    chatOverlay_.setSendSoundEnabled(manager_.chatSendSound());
+    const QString customCue = roleBehavior_.value(QStringLiteral("thinkingCue")).toString().trimmed();
+    chatOverlay_.setRoleWaitCueText(customCue);
+}
+
+void PetInstance::setPersonality(PetPersonalityPreset preset, bool persist)
+{
+    personality_ = preset;
+    if (persist) {
+        manager_.stored().setPersonality(roleId_, preset);
+    }
+}
+
+PetSlotRecord PetInstance::buildSlotRecord() const
+{
+    PetSlotRecord rec;
+    rec.roleId = roleId_;
+    rec.currentCenter = QPointF(window_.pos()) + window_.visualCenterOffset();
+    rec.size = window_.visualSize();
+    rec.personalSpacePx = personalityTraits(personality_).personalSpacePx;
+    rec.personality = personality_;
+    rec.rhythm = effectiveRhythm_;
+    rec.activity = movement_.activity();
+    rec.busy = isBusyOrSpeaking() || window_.isDragging() || !window_.isVisible();
+    rec.roaming = roaming_;
+    return rec;
+}
+
+void PetInstance::moveToFlockTarget(const QPointF& topLeft)
+{
+    if (lockedInPlace_ || formationHold_ || !window_.isVisible() || window_.isDragging() || !roaming_ || effectiveRhythm_ == EffectiveRhythm::Focus) {
+        return;
+    }
+    const QPointF center = topLeft + QPointF(window_.width() / 2.0, window_.height() / 2.0);
+    manager_.blackboard().setReservedCenter(roleId_, center);
+    movement_.moveTo(center);
+}
+
+void PetInstance::moveToFormationTarget(const QPointF& topLeft, double speedScale, bool allowOffscreen)
+{
+    if (lockedInPlace_ || !window_.isVisible() || window_.isDragging()) {
+        return;
+    }
+    const QPointF center = topLeft + QPointF(window_.width() / 2.0, window_.height() / 2.0);
+    manager_.blackboard().setReservedCenter(roleId_, center);
+    movement_.moveTo(center, speedScale, allowOffscreen);
+}
+
+void PetInstance::moveToTetherTarget(const QPointF& targetCenter, double speedScale)
+{
+    if (lockedInPlace_ || !window_.isVisible() || window_.isDragging()) {
+        return;
+    }
+    movement_.moveTo(targetCenter, speedScale);
+}
+
+void PetInstance::reactToPassBy(PetPersonalityPreset otherPersonality)
+{
+    Q_UNUSED(otherPersonality);
+    if (!window_.isVisible() || window_.isDragging()) {
+        return;
+    }
+    movement_.pauseBriefly(personality_ == PetPersonalityPreset::Calm ? 0.55 : 0.75);
+    if (personality_ == PetPersonalityPreset::Lively || personality_ == PetPersonalityPreset::Curious) {
+        window_.playBounce();
+    } else {
+        window_.playListenAck();
+    }
+}
+
+void PetInstance::saySocialMicroLine(const QString& text)
+{
+    if (!window_.isVisible() || manager_.focus().quiet() || isBusyOrSpeaking()) {
+        return;
+    }
+    chatOverlay_.sayBanter(text);
+}
+
+void PetInstance::dismissBackgroundSpeech()
+{
+    chatOverlay_.dismissProactiveSpeech();
+}
+
+bool PetInstance::startAiBanter(const QString& promptHint, std::function<void(const QString&)> onFinished)
+{
+    if (!window_.isVisible() || manager_.focus().quiet() || isBusyOrSpeaking() || roleId_.isEmpty()) {
+        return false;
+    }
+    chat_.setRole(roleId_);
+    pendingBanterCallback_ = std::move(onFinished);
+    if (!chat_.speakBanter(promptHint)) {
+        pendingBanterCallback_ = {};
+        return false;
+    }
+    return true;
 }
 
 void PetInstance::selectKibble(const QString& kibble, bool persist)
@@ -1296,7 +1633,7 @@ void PetInstance::syncCompanionRhythm(const ForegroundContext& fg, const QDateTi
         }
         movement_.setRhythm(next);
         scheduleNextProactive(now);
-    } else if (!nextProactiveAt_.isValid() && rhythmProfile(effectiveRhythm_).proactiveMinSec > 0) {
+    } else if (!nextProactiveAt_.isValid() && ::applyBehaviorTuning(effectiveRhythm_, manager_.behaviorTuning()).proactiveMinSec > 0) {
         scheduleNextProactive(now);
     }
     if (treatCard_) {
@@ -1304,9 +1641,15 @@ void PetInstance::syncCompanionRhythm(const ForegroundContext& fg, const QDateTi
     }
 }
 
+void PetInstance::applyBehaviorTuning(const BehaviorTuning& tuning)
+{
+    movement_.setTuning(tuning);
+    scheduleNextProactive(QDateTime::currentDateTime());
+}
+
 void PetInstance::scheduleNextProactive(const QDateTime& now)
 {
-    const RhythmProfile profile = rhythmProfile(effectiveRhythm_);
+    const RhythmProfile profile = ::applyBehaviorTuning(effectiveRhythm_, manager_.behaviorTuning());
     if (profile.proactiveMinSec <= 0 || profile.proactiveMaxSec <= 0) {
         nextProactiveAt_ = QDateTime();
         return;
@@ -1316,37 +1659,100 @@ void PetInstance::scheduleNextProactive(const QDateTime& now)
     nextProactiveAt_ = now.addSecs(delay);
 }
 
+void PetInstance::playRandomSpeechFromShareAsync(const RoleShare& share)
+{
+    auto choices = randomSpeechChoices(share);
+    if (choices.isEmpty() || manager_.focus().quiet() || !window_.isVisible()) {
+        return;
+    }
+    const auto firstPick = speechDraw_.take(roleId_, choices);
+    if (firstPick.recording.isEmpty()) {
+        chatOverlay_.sayRandom(firstPick.text);
+        return;
+    }
+    const QString dbPath = manager_.library().databasePath();
+    if (dbPath.isEmpty() || dbPath == QStringLiteral(":memory:")) {
+        QString err;
+        auto pick = firstPick;
+        while (!choices.isEmpty()) {
+            if (pick.recording.isEmpty()) {
+                chatOverlay_.sayRandom(pick.text);
+                return;
+            }
+            const auto audio = manager_.library().roleRecording(roleId_, pick.recording, err);
+            if (!audio.isEmpty() && recordingDigest(audio) == pick.digest) {
+                chatOverlay_.sayRandom(pick.text, audio);
+                return;
+            }
+            choices.removeIf([&](const RandomSpeechChoice& item) { return item.id == pick.id; });
+            if (!choices.isEmpty()) {
+                pick = speechDraw_.take(roleId_, choices);
+            }
+        }
+        return;
+    }
+
+    const quint64 gen = ++speechLoadGen_;
+    const QString roleId = roleId_;
+    const QPointer<PetInstance> guard(this);
+    (void)QtConcurrent::run([guard, gen, dbPath, roleId, firstPick, choices]() mutable {
+        RoleLibrary worker;
+        QString err;
+        if (!worker.openReadOnly(dbPath, err)) {
+            return;
+        }
+        QString chosenText;
+        QByteArray chosenAudio;
+        auto tryChoice = [&](const RandomSpeechChoice& c) -> bool {
+            if (c.recording.isEmpty()) {
+                chosenText = c.text;
+                return true;
+            }
+            const QByteArray audio = worker.roleRecording(roleId, c.recording, err);
+            if (!audio.isEmpty() && recordingDigest(audio) == c.digest) {
+                chosenText = c.text;
+                chosenAudio = audio;
+                return true;
+            }
+            return false;
+        };
+        bool matched = tryChoice(firstPick);
+        if (!matched) {
+            for (const auto& item : choices) {
+                if (item.id == firstPick.id) continue;
+                if (tryChoice(item)) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            return;
+        }
+        QMetaObject::invokeMethod(qApp, [guard, gen, chosenText = std::move(chosenText), chosenAudio = std::move(chosenAudio)]() mutable {
+            if (!guard || guard->speechLoadGen_ != gen || guard->manager_.focus().quiet() || !guard->window_.isVisible()) {
+                return;
+            }
+            guard->chatOverlay_.sayRandom(chosenText, chosenAudio);
+        }, Qt::QueuedConnection);
+    });
+}
+
 bool PetInstance::triggerProactiveSpeech(const QDateTime& now)
 {
     if (roleId_.isEmpty() || chat_.busy() || manager_.focus().quiet()) {
         return false;
     }
     chat_.setRole(roleId_);
-    QString err;
-    const auto share = manager_.library().shareFor(roleId_, err, false);
     bool spoke = false;
-    if (randomSpeechConfig(share.behavior).withAi && chat_.speak()) {
+    if (randomSpeechConfig(cachedShareMeta_.behavior).withAi && chat_.speak()) {
         spoke = true;
-    } else {
-        auto choices = randomSpeechChoices(share);
-        while (!choices.isEmpty()) {
-            const auto pick = speechDraw_.take(roleId_, choices);
-            if (pick.recording.isEmpty()) {
-                chatOverlay_.sayRandom(pick.text);
-                spoke = true;
-                break;
-            }
-            const auto audio = manager_.library().roleRecording(roleId_, pick.recording, err);
-            if (!audio.isEmpty() && recordingDigest(audio) == pick.digest) {
-                chatOverlay_.sayRandom(pick.text, audio);
-                spoke = true;
-                break;
-            }
-            choices.removeIf([&](const RandomSpeechChoice& item) { return item.id == pick.id; });
-        }
+    } else if (!randomSpeechChoices(cachedShareMeta_).isEmpty()) {
+        playRandomSpeechFromShareAsync(cachedShareMeta_);
+        spoke = true;
     }
     if (spoke) {
-        const double cost = rhythmProfile(effectiveRhythm_).proactiveActivityCost;
+        const double cost = ::applyBehaviorTuning(effectiveRhythm_, manager_.behaviorTuning()).proactiveActivityCost;
         if (cost > 0.0) {
             movement_.adjustActivity(-cost);
         }
@@ -1379,37 +1785,95 @@ void PetInstance::useTreat(PetTreat treat)
         movement_.adjustActivity(catnipActivityGain);
         treatEffect_.play(treat);
         runEvent(CompanionEvent::Catnip);
+        manager_.publishSocialAd(AdKind::UserTreat, roleId_, QPointF(window_.frameGeometry().center()),
+                                 360.0, 2, 7500);
     } else if (movement_.activity() > 0) {
         activityMeter_.flash(Feedback::Lower);
         movement_.adjustActivity(-yarnActivityCost);
         treatEffect_.play(treat);
-        if (!runEvent(CompanionEvent::Yarn) && window_.isVisible()
-            && !playRoleAction(ActionSlot::Happy, false)) {
-            window_.playBounce();
+        if (!runEvent(CompanionEvent::Yarn) && window_.isVisible()) {
+            playRoleAction(ActionSlot::Happy, false, [this] { window_.playBounce(); });
         }
+        manager_.publishSocialAd(AdKind::UserTreat, roleId_, QPointF(window_.frameGeometry().center()),
+                                 360.0, 2, 7500);
     } else {
         activityMeter_.flash(Feedback::Neutral);
     }
     saveState();
 }
 
-bool PetInstance::playRoleAction(ActionSlot slot, bool explainMissing)
+bool PetInstance::playRoleAction(ActionSlot slot, bool explainMissing, std::function<void()> onMissing)
 {
-    QString actionError;
-    auto asset = loadRoleAction(manager_.library(), roleId_, slot, manager_.builtInPath(), actionError);
-    if (!asset) {
-        if (explainMissing) {
-            QMessageBox::information(&window_, QStringLiteral("无法播放动作"), actionError.isEmpty()
-                ? QStringLiteral("可以在「动作与姿态 → 配置角色动作」中为「%1」设置%2素材。")
-                      .arg(roleName_, actionSlotName(slot))
-                : actionError);
+    const int slotKey = static_cast<int>(slot);
+    const auto cachedIt = cachedActions_.constFind(slotKey);
+    if (cachedIt != cachedActions_.constEnd()) {
+        window_.playAction(makePlayableAsset(cachedIt.value()), slot == ActionSlot::Sleepy ? 2200 : 1200);
+        if (!manager_.isDesktopHidden()) {
+            window_.show();
         }
-        return false;
+        return true;
     }
-    window_.playAction(std::move(*asset), slot == ActionSlot::Sleepy ? 2200 : 1200);
-    if (!manager_.isDesktopHidden()) {
-        window_.show();
+
+    const QString dbPath = manager_.library().databasePath();
+    if (roleId_ == RoleLibrary::builtInId() || dbPath.isEmpty() || dbPath == QStringLiteral(":memory:")) {
+        QString actionError;
+        auto asset = loadRoleAction(manager_.library(), roleId_, slot, manager_.builtInPath(), actionError);
+        if (!asset) {
+            if (onMissing) {
+                onMissing();
+            } else if (explainMissing) {
+                QMessageBox::information(&window_, QStringLiteral("无法播放动作"), actionError.isEmpty()
+                    ? QStringLiteral("可以在「动作与姿态 → 配置角色动作」中为「%1」设置%2素材。")
+                          .arg(roleName_, actionSlotName(slot))
+                    : actionError);
+            }
+            return false;
+        }
+        window_.playAction(std::move(*asset), slot == ActionSlot::Sleepy ? 2200 : 1200);
+        if (!manager_.isDesktopHidden()) {
+            window_.show();
+        }
+        return true;
     }
+
+    const quint64 gen = ++actionLoadGen_;
+    const QString roleId = roleId_;
+    const QString roleName = roleName_;
+    const QPointer<PetInstance> guard(this);
+    (void)QtConcurrent::run([guard, gen, dbPath, roleId, roleName, slot, slotKey, explainMissing,
+                             onMissing = std::move(onMissing)]() mutable {
+        QString actionError;
+        std::optional<PreparedPetAsset> prepared;
+        RoleLibrary worker;
+        if (worker.openReadOnly(dbPath, actionError)) {
+            if (const auto stored = worker.actionFor(roleId, slot, actionError)) {
+                prepared = decodePetPixels(stored->bytes, actionError);
+            }
+        }
+        QMetaObject::invokeMethod(qApp, [guard, gen, slot, slotKey, roleName, explainMissing,
+                                         prepared = std::move(prepared), actionError = std::move(actionError),
+                                         onMissing = std::move(onMissing)]() mutable {
+            if (!guard || guard->actionLoadGen_ != gen) {
+                return;
+            }
+            if (!prepared) {
+                if (onMissing) {
+                    onMissing();
+                } else if (explainMissing) {
+                    QMessageBox::information(&guard->window_, QStringLiteral("无法播放动作"), actionError.isEmpty()
+                        ? QStringLiteral("可以在「动作与姿态 → 配置角色动作」中为「%1」设置%2素材。")
+                              .arg(roleName, actionSlotName(slot))
+                        : actionError);
+                }
+                return;
+            }
+            guard->cachedActions_.insert(slotKey, *prepared);
+            guard->window_.playAction(makePlayableAsset(std::move(*prepared)), slot == ActionSlot::Sleepy ? 2200 : 1200);
+            if (!guard->manager_.isDesktopHidden()) {
+                guard->window_.show();
+            }
+        }, Qt::QueuedConnection);
+    });
     return true;
 }
 
@@ -1421,10 +1885,12 @@ bool PetInstance::playEventAction(const QJsonObject& binding)
     }
     if (action == QStringLiteral("idle")) {
         window_.returnToIdle();
-    } else if (action == QStringLiteral("bounce")
-        || (action == QStringLiteral("happy") && !playRoleAction(ActionSlot::Happy, false))
-        || (action == QStringLiteral("sleepy") && !playRoleAction(ActionSlot::Sleepy, false))) {
+    } else if (action == QStringLiteral("bounce")) {
         window_.playBounce();
+    } else if (action == QStringLiteral("happy")) {
+        playRoleAction(ActionSlot::Happy, false, [this] { window_.playBounce(); });
+    } else if (action == QStringLiteral("sleepy")) {
+        playRoleAction(ActionSlot::Sleepy, false, [this] { window_.playBounce(); });
     }
     return true;
 }
@@ -1475,9 +1941,10 @@ void PetInstance::handleFocusCompleted(bool announce, bool allowFallbackVoice)
     if (playEventAction(binding)) {
         return;
     }
-    if (endAct == FocusSession::EndAction::Bounce
-        || (endAct == FocusSession::EndAction::Happy && !playRoleAction(ActionSlot::Happy, false))) {
+    if (endAct == FocusSession::EndAction::Bounce) {
         window_.playBounce();
+    } else if (endAct == FocusSession::EndAction::Happy) {
+        playRoleAction(ActionSlot::Happy, false, [this] { window_.playBounce(); });
     }
 }
 
@@ -1500,7 +1967,7 @@ bool PetInstance::pollReminder(const QDateTime& now, bool anyVoiceBusy)
     if (!available || effectiveRhythm_ == EffectiveRhythm::Focus) {
         return false;
     }
-    const RhythmProfile profile = rhythmProfile(effectiveRhythm_);
+    const RhythmProfile profile = ::applyBehaviorTuning(effectiveRhythm_, manager_.behaviorTuning());
     if (profile.proactiveMinSec <= 0) {
         return false;
     }
@@ -1519,7 +1986,9 @@ void PetInstance::openRoleCardDialog()
     if (!manager_.library().available() || roleId_.isEmpty()) {
         return;
     }
-    showRoleCard(window_, manager_.library(), roleId_, manager_.voiceTraining());
+    showRoleCard(window_, manager_.library(), roleId_, manager_.voiceTraining(), [this] {
+        manager_.refreshAllMetadata();
+    });
     manager_.refreshAllMetadata();
 }
 
@@ -1572,16 +2041,41 @@ void PetInstance::openChatHistory()
 
 void PetInstance::updateMenuState()
 {
+    manager_.setLastInteractedRole(roleId_);
     movement_.postpone();
     syncCompanionRhythm();
     if (statusBanner_) {
-        statusBanner_->refresh(window_.previewPixmap(), roleName_, movement_.activity(),
+        const QString displayName = lockedInPlace_ ? (roleName_ + QStringLiteral(" · 已锁定")) : roleName_;
+        statusBanner_->refresh(window_.previewPixmap(), displayName, movement_.activity(),
                                window_.scalePercent(), clickThrough(),
                                manager_.petIndex(roleId_) + 1, static_cast<int>(manager_.petCount()));
     }
     if (quickControls_) {
         quickControls_->sync(roaming(), followAllSpaces_, alwaysOnTop_, clickThrough());
     }
+    if (lockInPlaceAction_) {
+        const QString hint = loadPetKeybinding(manager_.stored().native(), PetActionId::ToggleLockInPlace).displayText();
+        lockInPlaceAction_->setText(hint.isEmpty()
+            ? QStringLiteral("原地锁定")
+            : QStringLiteral("原地锁定 (%1)").arg(hint));
+        QSignalBlocker b(lockInPlaceAction_);
+        lockInPlaceAction_->setChecked(lockedInPlace_);
+    }
+    const bool isLeader = (manager_.formationLeaderId() == roleId_);
+    const FormationMode mode = manager_.formationMode();
+    if (followLineAction_) followLineAction_->setChecked(isLeader && mode == FormationMode::Line);
+    if (followDiamondAction_) followDiamondAction_->setChecked(isLeader && mode == FormationMode::Diamond);
+    if (followSquareAction_) followSquareAction_->setChecked(isLeader && mode == FormationMode::Square);
+    if (followEdgeBottomAction_) followEdgeBottomAction_->setChecked(mode == FormationMode::EdgeBottom);
+    if (followEdgeTopAction_) followEdgeTopAction_->setChecked(mode == FormationMode::EdgeTop);
+    if (followEdgeLeftAction_) followEdgeLeftAction_->setChecked(mode == FormationMode::EdgeLeft);
+    if (followEdgeRightAction_) followEdgeRightAction_->setChecked(mode == FormationMode::EdgeRight);
+    if (followEdgePerimeterAction_) followEdgePerimeterAction_->setChecked(mode == FormationMode::EdgePerimeter);
+    if (followEdgeReflowAction_) {
+        QSignalBlocker b(followEdgeReflowAction_);
+        followEdgeReflowAction_->setChecked(manager_.formationEdgeReflow());
+    }
+    if (followOffAction_) followOffAction_->setEnabled(mode != FormationMode::None);
     if (voiceTestAction_) {
         voiceTestAction_->setEnabled(window_.isVisible() && voice_.available());
     }
@@ -1589,8 +2083,8 @@ void PetInstance::updateMenuState()
         scaleInfoAction_->setText(QStringLiteral("当前大小：%1%").arg(window_.scalePercent()));
     }
     if (dismissAction_) {
-        dismissAction_->setVisible(manager_.petCount() > 1);
-        dismissAction_->setEnabled(manager_.petCount() > 1);
+        dismissAction_->setVisible(true);
+        dismissAction_->setEnabled(true);
     }
     if (visibilityAction_) {
         visibilityAction_->setText(manager_.isDesktopHidden()
@@ -1676,6 +2170,67 @@ void PetInstance::buildContextMenu()
     contextMenu_.addAction(quickAction);
     contextMenu_.addSeparator();
 
+    // 1.5 Quick Gather Formation & Lock-In-Place
+    auto* followMenu = contextMenu_.addMenu(QStringLiteral("快速集合"));
+    assignMenuGlyph(followMenu->menuAction(), MenuGlyph::PetsGroup);
+    followLineAction_ = followMenu->addAction(QStringLiteral("线性排列（一字排开）"));
+    followDiamondAction_ = followMenu->addAction(QStringLiteral("棱形排列（菱形护卫）"));
+    followSquareAction_ = followMenu->addAction(QStringLiteral("方形排列（方阵整齐）"));
+    followMenu->addSeparator();
+    followEdgeBottomAction_ = followMenu->addAction(QStringLiteral("贴底排布（底边一字）"));
+    followEdgeTopAction_ = followMenu->addAction(QStringLiteral("贴顶排布（顶边一字）"));
+    followEdgeLeftAction_ = followMenu->addAction(QStringLiteral("贴左排布（左边竖排）"));
+    followEdgeRightAction_ = followMenu->addAction(QStringLiteral("贴右排布（右边竖排）"));
+    followEdgePerimeterAction_ = followMenu->addAction(QStringLiteral("四边环绕（沿屏幕四周）"));
+    for (auto* act : {followLineAction_, followDiamondAction_, followSquareAction_,
+                      followEdgeBottomAction_, followEdgeTopAction_, followEdgeLeftAction_,
+                      followEdgeRightAction_, followEdgePerimeterAction_}) {
+        act->setCheckable(true);
+    }
+    connect(followLineAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::Line, roleId_);
+    });
+    connect(followDiamondAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::Diamond, roleId_);
+    });
+    connect(followSquareAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::Square, roleId_);
+    });
+    connect(followEdgeBottomAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::EdgeBottom, roleId_);
+    });
+    connect(followEdgeTopAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::EdgeTop, roleId_);
+    });
+    connect(followEdgeLeftAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::EdgeLeft, roleId_);
+    });
+    connect(followEdgeRightAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::EdgeRight, roleId_);
+    });
+    connect(followEdgePerimeterAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::EdgePerimeter, roleId_);
+    });
+    followMenu->addSeparator();
+    followEdgeReflowAction_ = followMenu->addAction(QStringLiteral("是否边界重排"));
+    followEdgeReflowAction_->setCheckable(true);
+    followEdgeReflowAction_->setToolTip(QStringLiteral("开启后，集合中将超出屏幕的桌宠会沿屏幕边界自动贴边排列，屏内桌宠保持原队形不受影响"));
+    connect(followEdgeReflowAction_, &QAction::triggered, &window_, [this](bool checked) {
+        manager_.setFormationEdgeReflow(checked);
+    });
+    followOffAction_ = followMenu->addAction(QStringLiteral("解除集合（恢复自由）"));
+    connect(followOffAction_, &QAction::triggered, &window_, [this] {
+        manager_.setFormation(FormationMode::None, {});
+    });
+
+    lockInPlaceAction_ = contextMenu_.addAction(QStringLiteral("原地锁定"));
+    assignMenuGlyph(lockInPlaceAction_, MenuGlyph::LayerOrder);
+    lockInPlaceAction_->setCheckable(true);
+    connect(lockInPlaceAction_, &QAction::triggered, &window_, [this](bool checked) {
+        setLockedInPlace(checked, true);
+    });
+    contextMenu_.addSeparator();
+
     // 2. Role Interaction, Companion & Display Submenus
     auto* dialogueMenu = contextMenu_.addMenu(QStringLiteral("对话与语音"));
     assignMenuGlyph(dialogueMenu->menuAction(), MenuGlyph::Dialogue);
@@ -1701,6 +2256,27 @@ void PetInstance::buildContextMenu()
             &QAction::triggered, &window_, [this] { playRoleAction(ActionSlot::Sleepy, true); });
     connect(actionsMenu->addAction(QCoreApplication::translate("DesktopMenu", "回到待机")),
             &QAction::triggered, &window_, &PetWindow::returnToIdle);
+    actionsMenu->addSeparator();
+    auto* personalitySub = actionsMenu->addMenu(QStringLiteral("角色性格模板"));
+    personalitySub->setToolTipsVisible(true);
+    auto* personalityGroup = new QActionGroup(personalitySub);
+    for (const auto preset : petPersonalityPresets) {
+        auto* act = personalitySub->addAction(personalityName(preset));
+        act->setToolTip(personalityDescription(preset));
+        act->setCheckable(true);
+        act->setData(static_cast<int>(preset));
+        personalityGroup->addAction(act);
+    }
+    connect(personalitySub, &QMenu::aboutToShow, &window_, [this, personalityGroup] {
+        for (QAction* act : personalityGroup->actions()) {
+            act->setChecked(act->data().toInt() == static_cast<int>(personality_));
+        }
+    });
+    connect(personalityGroup, &QActionGroup::triggered, &window_, [this](QAction* selected) {
+        if (selected) {
+            setPersonality(static_cast<PetPersonalityPreset>(selected->data().toInt()), true);
+        }
+    });
     actionsMenu->addSeparator();
     connect(actionsMenu->addAction(QStringLiteral("配置角色动作…")),
             &QAction::triggered, &window_, [this] { openActionsDialog(); });
@@ -1771,9 +2347,13 @@ void PetInstance::buildContextMenu()
     connect(assetsMenu->addAction(QStringLiteral("备份本地角色库…")),
             &QAction::triggered, &window_, [this] { manager_.backupLibrary(&window_); });
 
-    auto* appSettingsMenu = contextMenu_.addMenu(QStringLiteral("偏好设置"));
-    assignMenuGlyph(appSettingsMenu->menuAction(), MenuGlyph::Settings);
-    manager_.populateAppSettingsMenu(*appSettingsMenu, &window_);
+    auto* appSettingsAction = contextMenu_.addAction(QStringLiteral("偏好设置…"));
+    assignMenuGlyph(appSettingsAction, MenuGlyph::Settings);
+    connect(appSettingsAction, &QAction::triggered, &window_, [this] {
+        QTimer::singleShot(0, &manager_, [mgr = &manager_, win = QPointer<QWidget>(&window_)] {
+            mgr->openPreferencesDialog(win.data());
+        });
+    });
 
     dismissAction_ = contextMenu_.addAction(QStringLiteral("收起此桌宠"));
     assignMenuGlyph(dismissAction_, MenuGlyph::Dismiss);
@@ -1797,7 +2377,7 @@ void PetInstance::buildContextMenu()
     quitAction->setShortcut(QKeySequence::Quit);
     quitAction->setShortcutContext(Qt::ApplicationShortcut);
     window_.addAction(quitAction);
-    connect(quitAction, &QAction::triggered, qApp, &QApplication::quit);
+    connect(quitAction, &QAction::triggered, &manager_, &DesktopPetManager::requestQuit);
 
     applyAuraMenuTheme(contextMenu_);
     connect(&contextMenu_, &QMenu::aboutToShow, &window_, [this] { updateMenuState(); });
@@ -1881,14 +2461,12 @@ void PetInstance::populateSubmenu(QMenu& sub)
     passAct->setChecked(clickThrough());
     connect(passAct, &QAction::toggled, &window_, [this](bool on) { setClickThrough(on); });
 
-    if (manager_.petCount() > 1) {
-        sub.addSeparator();
-        auto* dismiss = sub.addAction(QStringLiteral("收起此桌宠"));
-        connect(dismiss, &QAction::triggered, &window_, [this] {
-            const QString id = roleId_;
-            QTimer::singleShot(0, &manager_, [mgr = &manager_, id] { mgr->dismissRole(id); });
-        });
-    }
+    sub.addSeparator();
+    auto* dismiss = sub.addAction(QStringLiteral("收起此桌宠"));
+    connect(dismiss, &QAction::triggered, &window_, [this] {
+        const QString id = roleId_;
+        QTimer::singleShot(0, &manager_, [mgr = &manager_, id] { mgr->dismissRole(id); });
+    });
 }
 
 // ============================================================================
@@ -1905,6 +2483,46 @@ DesktopPetManager::DesktopPetManager(RoleLibrary& library, const QString& librar
       voiceTraining_(voiceTraining),
       builtInPath_(std::move(builtInPath))
 {
+    if (qApp) {
+        qApp->installEventFilter(this);
+    }
+    connect(&voiceTraining_, &VoiceTraining::trainingFinished, this,
+        [this](bool ok, const QString& roleId, TrainingBackendId backend, const QString& jobFolder) {
+            if (!ok || roleId.isEmpty() || !library_.available()) {
+                return;
+            }
+            if (backend == TrainingBackendId::GptSovitsV2Pro && !jobFolder.isEmpty()) {
+                QFile resFile(QDir(jobFolder).filePath(QStringLiteral("gptsovits_result.json")));
+                if (resFile.open(QIODevice::ReadOnly)) {
+                    const auto doc = QJsonDocument::fromJson(resFile.readAll()).object();
+                    const auto refs = doc.value(QStringLiteral("refs")).toObject();
+                    const auto weights = doc.value(QStringLiteral("weights")).toObject();
+                    for (auto it = refs.constBegin(); it != refs.constEnd(); ++it) {
+                        const QString lang = it.key();
+                        const auto refObj = it.value().toObject();
+                        auto cfg = loadGptSovitsRoleConfig(stored_.native(), roleId, lang);
+                        const QString refAudio = refObj.value(QStringLiteral("ref_audio")).toString().trimmed();
+                        const QString promptText = refObj.value(QStringLiteral("prompt_text")).toString().trimmed();
+                        if (!refAudio.isEmpty()) cfg.refAudioPath = refAudio;
+                        if (!promptText.isEmpty()) cfg.promptText = promptText;
+                        cfg.promptLang = lang;
+                        const auto wObj = weights.value(lang).toObject();
+                        const QString gptW = wObj.value(QStringLiteral("gpt")).toString().trimmed();
+                        const QString sovitsW = wObj.value(QStringLiteral("sovits")).toString().trimmed();
+                        if (!gptW.isEmpty()) cfg.gptWeightsPath = gptW;
+                        if (!sovitsW.isEmpty()) cfg.sovitsWeightsPath = sovitsW;
+                        saveGptSovitsRoleConfig(stored_.native(), roleId, lang, cfg);
+                    }
+                    stored_.native().sync();
+                }
+            }
+            QString err;
+            auto share = library_.shareFor(roleId, err, true);
+            if (err.isEmpty() && ensureRoleReferenceVoices(share)) {
+                library_.saveShare(roleId, share, err);
+            }
+            refreshRole(roleId, false);
+        });
     connect(&focus_, &FocusSession::changed, this, [this] {
         for (auto& pet : pets_) {
             pet->syncQuietMode();
@@ -1981,6 +2599,25 @@ DesktopPetManager::DesktopPetManager(RoleLibrary& library, const QString& librar
     connect(&reminderTimer_, &QTimer::timeout, this, &DesktopPetManager::checkReminders);
     reminderTimer_.start();
 
+    flockTimer_.setInterval(450);
+    connect(&flockTimer_, &QTimer::timeout, this, &DesktopPetManager::tickFlockCoordinator);
+    flockTimer_.start();
+
+    formationFollowTimer_.setInterval(50);
+    formationFollowTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&formationFollowTimer_, &QTimer::timeout, this, &DesktopPetManager::tickFormationFollow);
+
+    formationRestoreTimer_.setSingleShot(true);
+    connect(&formationRestoreTimer_, &QTimer::timeout, this, [this] {
+        pendingSpaceTransitCount_ = 0;
+        if (pendingFormationRestoreAfterTransit_) {
+            pendingFormationRestoreAfterTransit_ = false;
+            restoreFormationAfterScreenSwitch();
+        }
+    });
+
+    QTimer::singleShot(1500, this, &DesktopPetManager::syncQwenVoicePoolConfig);
+
 #ifdef Q_OS_MACOS
     windowLayers_.spaceSwitched = [this](const QList<PetWindow*>& switchedWindows, int spaceDelta) {
         if (hidden_ || switchedWindows.isEmpty()) {
@@ -1991,6 +2628,7 @@ DesktopPetManager::DesktopPetManager(RoleLibrary& library, const QString& librar
             QList<PetInstance*> pets;
         };
         QList<ScreenGroup> groups;
+        int scheduledCount = 0;
         for (PetWindow* w : switchedWindows) {
             PetInstance* owner = nullptr;
             for (const auto& pet : pets_) {
@@ -2016,6 +2654,15 @@ DesktopPetManager::DesktopPetManager(RoleLibrary& library, const QString& librar
             if (!grouped) {
                 groups.append({targetScreen, {owner}});
             }
+            ++scheduledCount;
+        }
+        if (formationMode_ != FormationMode::None && scheduledCount > 0) {
+            formationFollowTimer_.stop();
+            formationFollowStates_.clear();
+            formationDraggedRoleId_.clear();
+            pendingSpaceTransitCount_ = scheduledCount;
+            pendingFormationRestoreAfterTransit_ = true;
+            formationRestoreTimer_.start(1800);
         }
 
         for (const auto& group : std::as_const(groups)) {
@@ -2037,13 +2684,30 @@ DesktopPetManager::DesktopPetManager(RoleLibrary& library, const QString& librar
                 });
             }
             const auto plans = planSpaceTransits(inputs);
+            const bool stagger = group.pets.size() > 1 && multiPetFlockEnabled();
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const QString leaderId = blackboard_.currentLeader(nowMs);
             for (size_t i = 0; i < plans.size(); ++i) {
                 PetInstance* pet = group.pets[static_cast<qsizetype>(i)];
-                const SpaceTransitPlan& plan = plans[i];
+                const SpaceTransitPlan plan = plans[i];
                 pet->prepareSpaceTransit(plan.landingPos.toPoint());
-                windowLayers_.movePetToActiveSpace(pet->window(), plan.startPos.toPoint(),
-                                                   windowLayers_.isCurrentSpaceFullScreen());
-                pet->startSpaceTransit(plan);
+                const int rank = (!leaderId.isEmpty() && pet->roleId() == leaderId) ? 0 : static_cast<int>(i) + 1;
+                const int delayMs = stagger ? qMin(360, rank * 90) : 0;
+                const QPointer<PetInstance> guardedPet(pet);
+                auto launch = [this, guardedPet, plan] {
+                    if (!guardedPet || !guardedPet->window().isVisible()) {
+                        onPetSpaceTransitFinished({});
+                        return;
+                    }
+                    windowLayers_.movePetToActiveSpace(guardedPet->window(), plan.startPos.toPoint(),
+                                                       windowLayers_.isCurrentSpaceFullScreen());
+                    guardedPet->startSpaceTransit(plan);
+                };
+                if (delayMs > 0) {
+                    QTimer::singleShot(delayMs, this, launch);
+                } else {
+                    launch();
+                }
             }
         }
     };
@@ -2052,7 +2716,58 @@ DesktopPetManager::DesktopPetManager(RoleLibrary& library, const QString& librar
 
 DesktopPetManager::~DesktopPetManager()
 {
-    saveAllStates();
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
+    prepareForQuit();
+}
+
+bool DesktopPetManager::eventFilter(QObject* watched, QEvent* event)
+{
+    if (event->type() == QEvent::KeyPress && !pets_.empty()) {
+        QWidget* focused = QApplication::focusWidget();
+        if (focused && (qobject_cast<QLineEdit*>(focused) || qobject_cast<QPlainTextEdit*>(focused)
+                        || qobject_cast<QTextEdit*>(focused) || qobject_cast<QKeySequenceEdit*>(focused)
+                        || qobject_cast<QAbstractSpinBox*>(focused))) {
+            return QObject::eventFilter(watched, event);
+        }
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        if (const auto action = matchPetKeyEvent(stored_.native(), *keyEvent)) {
+            PetInstance* target = nullptr;
+            const QPoint cursor = QCursor::pos();
+            for (const auto& pet : pets_) {
+                if (pet->window().isVisible() && pet->window().frameGeometry().contains(cursor)) {
+                    target = pet.get();
+                    break;
+                }
+            }
+            if (!target && focused) {
+                QWidget* top = focused->window();
+                for (const auto& pet : pets_) {
+                    if (&pet->window() == top) {
+                        target = pet.get();
+                        break;
+                    }
+                }
+            }
+            if (!target && !lastInteractedRoleId_.isEmpty()) {
+                target = findPet(lastInteractedRoleId_);
+            }
+            if (!target) {
+                for (const auto& pet : pets_) {
+                    if (pet->window().isVisible()) {
+                        target = pet.get();
+                        break;
+                    }
+                }
+            }
+            if (target && target->handleAction(*action)) {
+                keyEvent->accept();
+                return true;
+            }
+        }
+    }
+    return QObject::eventFilter(watched, event);
 }
 
 void DesktopPetManager::watchScreen(QScreen* screen)
@@ -2143,7 +2858,7 @@ bool DesktopPetManager::startInitialPets(const QString& commandLineAsset, const 
                 qWarning().noquote() << QStringLiteral("无法恢复角色 %1：").arg(id) << restoreErr;
             }
         }
-        if (pets_.empty()) {
+        if (pets_.empty() && !stored_.native().contains(QStringLiteral("pet/activeRoleIds"))) {
             QString entriesErr;
             const auto availableRoles = library_.entries(entriesErr);
             if (!availableRoles.isEmpty()) {
@@ -2224,6 +2939,85 @@ void DesktopPetManager::setAllClickThrough(bool enabled)
     }
 }
 
+bool DesktopPetManager::allRoaming() const
+{
+    if (pets_.empty()) {
+        return true;
+    }
+    for (const auto& pet : pets_) {
+        if (!pet->roaming()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DesktopPetManager::setAllRoaming(bool enabled)
+{
+    for (auto& pet : pets_) {
+        pet->setRoaming(enabled);
+    }
+}
+
+bool DesktopPetManager::allLockedInPlace() const
+{
+    if (pets_.empty()) {
+        return false;
+    }
+    for (const auto& pet : pets_) {
+        if (!pet->lockedInPlace()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DesktopPetManager::setAllLockedInPlace(bool locked)
+{
+    for (auto& pet : pets_) {
+        pet->setLockedInPlace(locked, false);
+    }
+}
+
+void DesktopPetManager::setAllScalePercent(int scalePercent)
+{
+    for (auto& pet : pets_) {
+        pet->resizePet(scalePercent);
+    }
+    if (formationMode_ != FormationMode::None) {
+        updateFormationPositions(true);
+    }
+}
+
+bool DesktopPetManager::primaryScreenOnly() const
+{
+    return stored_.primaryScreenOnly();
+}
+
+bool DesktopPetManager::normalizeVisualSize() const
+{
+    return stored_.normalizeVisualSize();
+}
+
+int DesktopPetManager::targetVisualSizePx() const
+{
+    return stored_.targetVisualSizePx();
+}
+
+void DesktopPetManager::setVisualSizeNormalization(bool enabled, int targetVisualPx)
+{
+    stored_.setNormalizeVisualSize(enabled);
+    stored_.setTargetVisualSizePx(targetVisualPx);
+    const int appliedPx = stored_.targetVisualSizePx();
+    for (auto& pet : pets_) {
+        pet->window().setVisualSizeNormalization(enabled, appliedPx);
+        pet->saveState(true);
+    }
+    if (formationMode_ != FormationMode::None) {
+        updateFormationPositions(true);
+    }
+}
+
 bool DesktopPetManager::allFollowSpaces() const
 {
     if (pets_.empty()) {
@@ -2289,6 +3083,269 @@ void DesktopPetManager::setShowActivityMeter(bool enabled)
     }
 }
 
+bool DesktopPetManager::chatRoleWaitCue() const
+{
+    return stored_.chatRoleWaitCue();
+}
+
+void DesktopPetManager::setChatRoleWaitCue(bool enabled)
+{
+    stored_.setChatRoleWaitCue(enabled);
+    for (auto& pet : pets_) {
+        pet->syncChatFeedbackPreferences();
+    }
+}
+
+bool DesktopPetManager::chatSendSound() const
+{
+    return stored_.chatSendSound();
+}
+
+void DesktopPetManager::setChatSendSound(bool enabled)
+{
+    stored_.setChatSendSound(enabled);
+    for (auto& pet : pets_) {
+        pet->syncChatFeedbackPreferences();
+    }
+}
+
+bool DesktopPetManager::multiPetFlockEnabled() const
+{
+    return stored_.multiPetFlockEnabled();
+}
+
+void DesktopPetManager::setMultiPetFlockEnabled(bool enabled)
+{
+    stored_.setMultiPetFlockEnabled(enabled);
+}
+
+bool DesktopPetManager::multiPetAiBanterEnabled() const
+{
+    return stored_.multiPetAiBanterEnabled();
+}
+
+void DesktopPetManager::setMultiPetAiBanterEnabled(bool enabled)
+{
+    stored_.setMultiPetAiBanterEnabled(enabled);
+}
+
+bool DesktopPetManager::qwenIdleUnloadEnabled() const
+{
+    return stored_.qwenIdleUnloadEnabled();
+}
+
+void DesktopPetManager::setQwenIdleUnloadEnabled(bool enabled)
+{
+    stored_.setQwenIdleUnloadEnabled(enabled);
+    syncQwenVoicePoolConfig();
+}
+
+int DesktopPetManager::qwenMaxWorkers() const
+{
+    return stored_.qwenMaxWorkers();
+}
+
+void DesktopPetManager::setQwenMaxWorkers(int count)
+{
+    stored_.setQwenMaxWorkers(count);
+    syncQwenVoicePoolConfig();
+}
+
+void DesktopPetManager::syncQwenVoicePoolConfig()
+{
+    QUrl endpoint(stored_.native().value(QStringLiteral("speech/endpoint")).toString().trimmed());
+    if (!endpoint.isValid() || endpoint.host().isEmpty()) {
+        endpoint.setScheme(QStringLiteral("http"));
+        endpoint.setHost(QStringLiteral("127.0.0.1"));
+        endpoint.setPort(17860);
+    }
+    const QString host = endpoint.host().toLower();
+    if (host != QStringLiteral("127.0.0.1") && host != QStringLiteral("localhost")) {
+        return;
+    }
+    endpoint.setPath(QStringLiteral("/v1/config"));
+    endpoint.setQuery({});
+
+    auto* manager = new QNetworkAccessManager(this);
+    manager->setProxy(QNetworkProxy::NoProxy);
+    QNetworkRequest request(endpoint);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setTransferTimeout(2000);
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("max_workers"), qwenMaxWorkers());
+    payload.insert(QStringLiteral("idle_unload_sec"), qwenIdleUnloadEnabled() ? 600.0 : 0.0);
+
+    QNetworkReply* reply = manager->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, manager, [manager, reply] {
+        reply->deleteLater();
+        manager->deleteLater();
+    });
+}
+
+void DesktopPetManager::onUserChatStarted(const QString& activeRoleId)
+{
+    if (pets_.size() < 2) {
+        return;
+    }
+    const int cap = qwenMaxWorkers();
+    for (auto& pet : pets_) {
+        if (pet->roleId() == activeRoleId) {
+            continue;
+        }
+        // In single-model mode, preempt background/proactive speech on other pets so user chat speaks promptly.
+        // In multi-model mode (2-3 workers), other pets can finish active user chats concurrently,
+        // while we still yield idle proactive chatter if the pool is already saturated.
+        if (cap <= 1 || pet->isVoiceBusy()) {
+            pet->dismissBackgroundSpeech();
+        }
+    }
+}
+
+BehaviorTuning DesktopPetManager::behaviorTuning() const
+{
+    return stored_.behaviorTuning();
+}
+
+void DesktopPetManager::setBehaviorTuning(const BehaviorTuning& tuning)
+{
+    stored_.setBehaviorTuning(tuning);
+    const BehaviorTuning applied = stored_.behaviorTuning();
+    for (auto& pet : pets_) {
+        pet->applyBehaviorTuning(applied);
+    }
+}
+
+void DesktopPetManager::openBehaviorTuningDialog(QWidget* parent)
+{
+    openPreferencesDialog(parent, 2);
+}
+
+void DesktopPetManager::setHotkeyPreferencesBridge(const HotkeyPreferencesBridge& bridge)
+{
+    hotkeyBridge_ = std::make_unique<HotkeyPreferencesBridge>(bridge);
+}
+
+void DesktopPetManager::openPreferencesDialog(QWidget* parent, int initialPage)
+{
+    Q_UNUSED(parent);
+    if (preferencesDialog_) {
+        preferencesDialog_->selectPage(initialPage);
+        preferencesDialog_->show();
+        preferencesDialog_->raise();
+        preferencesDialog_->activateWindow();
+        return;
+    }
+    const HotkeyPreferencesBridge bridge = hotkeyBridge_ ? *hotkeyBridge_ : HotkeyPreferencesBridge{};
+    auto* dialog = new PreferencesDialog(*this, bridge, nullptr);
+    dialog->setWindowModality(Qt::NonModal);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    preferencesDialog_ = dialog;
+    dialog->selectPage(initialPage);
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void DesktopPetManager::openReleasesPage() const
+{
+    QUrl url;
+    url.setScheme(QStringLiteral("https"));
+    url.setHost(QStringLiteral("github.com"));
+    url.setPath(QStringLiteral("/StewardAndrecher/AuraPet/releases/latest"));
+    QDesktopServices::openUrl(url);
+}
+
+void DesktopPetManager::requestQuit()
+{
+    if (quitting_) {
+        return;
+    }
+    quitting_ = true;
+    reminderTimer_.stop();
+    flockTimer_.stop();
+    formationFollowTimer_.stop();
+    formationRestoreTimer_.stop();
+    if (preferencesDialog_) {
+        preferencesDialog_->hide();
+        delete preferencesDialog_.data();
+        preferencesDialog_.clear();
+    }
+    const auto windows = QApplication::topLevelWidgets();
+    for (QWidget* w : windows) {
+        if (!w) {
+            continue;
+        }
+        if (auto* dlg = qobject_cast<QDialog*>(w)) {
+            dlg->reject();
+            dlg->hide();
+        } else if (auto* menu = qobject_cast<QMenu*>(w)) {
+            menu->hide();
+        }
+    }
+    while (auto* modal = QApplication::activeModalWidget()) {
+        modal->close();
+        if (QApplication::activeModalWidget() == modal) {
+            break;
+        }
+    }
+    QTimer::singleShot(0, qApp, [this] {
+        prepareForQuit();
+        QCoreApplication::exit(0);
+    });
+}
+
+void DesktopPetManager::prepareForQuit()
+{
+    if (tornDown_) {
+        return;
+    }
+    tornDown_ = true;
+    quitting_ = true;
+    reminderTimer_.stop();
+    flockTimer_.stop();
+    formationFollowTimer_.stop();
+    saveAllStates();
+    if (preferencesDialog_) {
+        preferencesDialog_->hide();
+        delete preferencesDialog_.data();
+        preferencesDialog_.clear();
+    }
+    const auto windows = QApplication::topLevelWidgets();
+    for (QWidget* w : windows) {
+        if (auto* dlg = qobject_cast<QDialog*>(w)) {
+            dlg->reject();
+            dlg->hide();
+        }
+    }
+    for (auto& pet : pets_) {
+        if (pet) {
+            pet->window().hide();
+        }
+    }
+    pets_.clear();
+    QThreadPool::globalInstance()->waitForDone(1500);
+}
+
+void DesktopPetManager::publishSocialAd(AdKind kind, const QString& sourceRoleId, const QPointF& center,
+                                        double radius, int maxSlots, qint64 ttlMs, const QString& payload)
+{
+    if (pets_.size() < 2 || !multiPetFlockEnabled() || focus_.quiet()) {
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    BehaviorAd ad;
+    ad.id = QStringLiteral("%1:%2:%3").arg(static_cast<int>(kind)).arg(sourceRoleId).arg(nowMs / 1000);
+    ad.kind = kind;
+    ad.sourceRoleId = sourceRoleId;
+    ad.position = center;
+    ad.radius = radius;
+    ad.maxSlots = maxSlots;
+    ad.expiresAtMs = nowMs + ttlMs;
+    ad.payload = payload;
+    blackboard_.publishAd(ad);
+}
+
 FocusMotionPolicy DesktopPetManager::focusMotionPolicy() const
 {
     return stored_.focusMotionPolicy();
@@ -2328,6 +3385,9 @@ void DesktopPetManager::moveAllToDisplay(const QScreen* screen)
     }
     for (auto& pet : pets_) {
         pet->moveToDisplay(screen);
+    }
+    if (formationMode_ != FormationMode::None) {
+        restoreFormationAfterScreenSwitch();
     }
 }
 
@@ -2411,7 +3471,7 @@ void DesktopPetManager::applyActiveRoles(const QStringList& requestedIds, bool m
 
 void DesktopPetManager::dismissRole(const QString& roleId)
 {
-    if (pets_.size() <= 1) {
+    if (pets_.empty()) {
         return;
     }
     auto current = activeRoleIds();
@@ -2671,9 +3731,987 @@ void DesktopPetManager::checkReminders()
     reminderCursor_ = (reminderCursor_ + 1) % count;
 }
 
+double DesktopPetManager::sampleFormationSpeedScale(const PetInstance& pet) const
+{
+    double base = 1.85;
+    switch (pet.personality()) {
+    case PetPersonalityPreset::Lively:  base = 2.25; break;
+    case PetPersonalityPreset::Curious: base = 2.05; break;
+    case PetPersonalityPreset::Calm:    base = 1.48; break;
+    case PetPersonalityPreset::Casual:  base = 1.78; break;
+    }
+    const double jitter = (QRandomGenerator::global()->generateDouble() - 0.5) * 0.80;
+    return qBound(1.20, base + jitter, 2.60);
+}
+
+namespace {
+QHash<PetInstance*, QPointF> applySoftBallEdgeReflow(
+    const QHash<PetInstance*, QPointF>& idealAnchors,
+    const QRect& area,
+    PetInstance* fixedPet = nullptr)
+{
+    QHash<PetInstance*, QPointF> result = idealAnchors;
+    const double pad = 8.0;
+    const double clearGap = 10.0;
+    const QRectF innerBounds(area.left() + pad, area.top() + pad,
+                             qMax(1.0, double(area.width()) - pad * 2.0),
+                             qMax(1.0, double(area.height()) - pad * 2.0));
+
+    auto visualRectForAnchor = [](PetInstance* p, const QPointF& anchor) -> QRectF {
+        const QPointF topLeft = anchor - p->window().visualAnchorOffset();
+        return p->window().visualRectInWindow().translated(topLeft);
+    };
+    auto anchorForVisualTopLeft = [](PetInstance* p, const QPointF& visTopLeft) -> QPointF {
+        const QPointF winTopLeft = visTopLeft - p->window().visualRectInWindow().topLeft();
+        return winTopLeft + p->window().visualAnchorOffset();
+    };
+    auto collidesAny = [clearGap](const QRectF& candidate, const QList<QRectF>& placed) -> bool {
+        const QRectF inflated = candidate.adjusted(-clearGap * 0.5, -clearGap * 0.5, clearGap * 0.5, clearGap * 0.5);
+        for (const QRectF& r : placed) {
+            if (inflated.intersects(r)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    QList<QRectF> placed;
+    struct OverflowItem {
+        PetInstance* pet = nullptr;
+        QPointF idealAnchor;
+        double overflowDist = 0.0;
+    };
+    QList<OverflowItem> overflowing;
+
+    for (auto it = idealAnchors.constBegin(); it != idealAnchors.constEnd(); ++it) {
+        PetInstance* p = it.key();
+        const QRectF vr = visualRectForAnchor(p, it.value());
+        const double ovL = qMax(0.0, innerBounds.left() - vr.left());
+        const double ovR = qMax(0.0, vr.right() - innerBounds.right());
+        const double ovT = qMax(0.0, innerBounds.top() - vr.top());
+        const double ovB = qMax(0.0, vr.bottom() - innerBounds.bottom());
+        const double ov = ovL + ovR + ovT + ovB;
+        if (p == fixedPet || ov <= 1.5) {
+            placed.append(vr);
+        } else {
+            overflowing.append({p, it.value(), ov});
+        }
+    }
+    if (overflowing.isEmpty()) {
+        return result;
+    }
+
+    std::sort(overflowing.begin(), overflowing.end(), [](const OverflowItem& a, const OverflowItem& b) {
+        return a.overflowDist < b.overflowDist;
+    });
+
+    for (const auto& item : overflowing) {
+        PetInstance* p = item.pet;
+        const QRectF vr = visualRectForAnchor(p, item.idealAnchor);
+        const double minX = innerBounds.left();
+        const double maxX = qMax(minX, innerBounds.right() - vr.width());
+        const double minY = innerBounds.top();
+        const double maxY = qMax(minY, innerBounds.bottom() - vr.height());
+        const double spanX = maxX - minX;
+        const double spanY = maxY - minY;
+        const double perim = 2.0 * (spanX + spanY);
+
+        const QPointF clampedTL(qBound(minX, vr.left(), maxX), qBound(minY, vr.top(), maxY));
+        const QRectF baseVr(clampedTL, vr.size());
+        if (!collidesAny(baseVr, placed)) {
+            result[p] = anchorForVisualTopLeft(p, clampedTL);
+            placed.append(baseVr);
+            continue;
+        }
+
+        if (perim < 4.0) {
+            placed.append(vr);
+            continue;
+        }
+
+        // Parameterize the screen boundary perimeter clockwise: Top -> Right -> Bottom -> Left.
+        auto pointAtPerimeter = [&](double s) -> QPointF {
+            s = std::fmod(s, perim);
+            if (s < 0.0) s += perim;
+            if (s < spanX) return QPointF(minX + s, minY);
+            s -= spanX;
+            if (s < spanY) return QPointF(maxX, minY + s);
+            s -= spanY;
+            if (s < spanX) return QPointF(maxX - s, maxY);
+            s -= spanX;
+            return QPointF(minX, maxY - s);
+        };
+
+        // Project clampedTL onto the closest perimeter parameter s0.
+        double s0 = 0.0;
+        const double dTop = qAbs(clampedTL.y() - minY);
+        const double dRight = qAbs(clampedTL.x() - maxX);
+        const double dBottom = qAbs(clampedTL.y() - maxY);
+        const double dLeft = qAbs(clampedTL.x() - minX);
+        const double minD = qMin(qMin(dTop, dRight), qMin(dBottom, dLeft));
+        if (minD == dTop) {
+            s0 = clampedTL.x() - minX;
+        } else if (minD == dRight) {
+            s0 = spanX + (clampedTL.y() - minY);
+        } else if (minD == dBottom) {
+            s0 = spanX + spanY + (maxX - clampedTL.x());
+        } else {
+            s0 = 2.0 * spanX + spanY + (maxY - clampedTL.y());
+        }
+
+        bool found = false;
+        const double step = 18.0;
+        const int maxSteps = int(std::ceil(perim * 0.5 / step)) + 1;
+        for (int k = 1; k <= maxSteps; ++k) {
+            for (const double sign : {1.0, -1.0}) {
+                const QPointF candTL = pointAtPerimeter(s0 + sign * k * step);
+                const QRectF candVr(candTL, vr.size());
+                if (!collidesAny(candVr, placed)) {
+                    result[p] = anchorForVisualTopLeft(p, candTL);
+                    placed.append(candVr);
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        if (!found) {
+            placed.append(vr);
+        }
+    }
+    return result;
+}
+} // namespace
+
+bool DesktopPetManager::formationEdgeReflow() const
+{
+    return stored_.formationEdgeReflow();
+}
+
+void DesktopPetManager::setFormationEdgeReflow(bool enabled)
+{
+    stored_.setFormationEdgeReflow(enabled);
+    if (formationMode_ != FormationMode::None) {
+        updateFormationPositions(true);
+    }
+}
+
+void DesktopPetManager::onPetSpaceTransitFinished(const QString& roleId)
+{
+    Q_UNUSED(roleId);
+    if (!pendingFormationRestoreAfterTransit_ || formationMode_ == FormationMode::None) {
+        return;
+    }
+    if (pendingSpaceTransitCount_ > 0) {
+        --pendingSpaceTransitCount_;
+    }
+#ifdef Q_OS_MACOS
+    for (const auto& pet : pets_) {
+        if (pet->window().isVisible() && pet->isSpaceTransiting()) {
+            return;
+        }
+    }
+#endif
+    if (pendingSpaceTransitCount_ <= 0) {
+        pendingFormationRestoreAfterTransit_ = false;
+        formationRestoreTimer_.stop();
+        QTimer::singleShot(110, this, &DesktopPetManager::restoreFormationAfterScreenSwitch);
+    }
+}
+
+void DesktopPetManager::restoreFormationAfterScreenSwitch()
+{
+    if (formationMode_ == FormationMode::None || hidden_ || pets_.empty()) {
+        return;
+    }
+    if (formationMode_ >= FormationMode::EdgeBottom || formationOffsets_.isEmpty()) {
+        updateFormationPositions(true);
+        return;
+    }
+    PetInstance* leader = findPet(formationLeaderId_);
+    if (!leader || !leader->window().isVisible()) {
+        for (const auto& p : pets_) {
+            if (p->window().isVisible() && formationOffsets_.contains(p->roleId())) {
+                leader = p.get();
+                formationLeaderId_ = p->roleId();
+                break;
+            }
+        }
+    }
+    if (!leader) {
+        return;
+    }
+    const QScreen* screen = leader->window().screen() ? leader->window().screen() : QGuiApplication::primaryScreen();
+    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1440, 900);
+
+    QPointF baseAnchor = leader->window().visualAnchorGlobal() - formationOffsets_.value(leader->roleId());
+    QHash<PetInstance*, QPointF> idealAnchors;
+    double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+    for (const auto& pet : pets_) {
+        if (!pet->window().isVisible() || pet->lockedInPlace() || !formationOffsets_.contains(pet->roleId())) {
+            continue;
+        }
+        const QPointF anchor = baseAnchor + formationOffsets_.value(pet->roleId());
+        idealAnchors.insert(pet.get(), anchor);
+        const QRectF vr = pet->window().visualRectInWindow().translated(anchor - pet->window().visualAnchorOffset());
+        minX = qMin(minX, vr.left());
+        maxX = qMax(maxX, vr.right());
+        minY = qMin(minY, vr.top());
+        maxY = qMax(maxY, vr.bottom());
+    }
+    if (idealAnchors.isEmpty()) {
+        return;
+    }
+
+    const double pad = 10.0;
+    const double totalW = maxX - minX;
+    const double totalH = maxY - minY;
+    double shiftX = 0.0;
+    double shiftY = 0.0;
+    if (!formationEdgeReflow()) {
+        if (totalW <= area.width() - pad * 2.0) {
+            if (minX < area.left() + pad) shiftX = (area.left() + pad) - minX;
+            else if (maxX > area.right() - pad) shiftX = (area.right() - pad) - maxX;
+        } else {
+            shiftX = area.center().x() - (minX + maxX) * 0.5;
+        }
+        if (totalH <= area.height() - pad * 2.0) {
+            if (minY < area.top() + pad) shiftY = (area.top() + pad) - minY;
+            else if (maxY > area.bottom() - pad) shiftY = (area.bottom() - pad) - maxY;
+        } else {
+            shiftY = area.center().y() - (minY + maxY) * 0.5;
+        }
+    }
+
+    formationAnchor_ = baseAnchor + QPointF(shiftX, shiftY);
+    QHash<PetInstance*, QPointF> shiftedIdeal;
+    for (auto it = idealAnchors.constBegin(); it != idealAnchors.constEnd(); ++it) {
+        shiftedIdeal.insert(it.key(), it.value() + QPointF(shiftX, shiftY));
+    }
+    const QHash<PetInstance*, QPointF> finalAnchors = formationEdgeReflow()
+        ? applySoftBallEdgeReflow(shiftedIdeal, area)
+        : shiftedIdeal;
+
+    for (auto it = finalAnchors.constBegin(); it != finalAnchors.constEnd(); ++it) {
+        PetInstance* p = it.key();
+        p->setFormationHold(true);
+        const QPointF topLeft = it.value() - p->window().visualAnchorOffset();
+        p->moveToFormationTarget(topLeft, sampleFormationSpeedScale(*p), true);
+    }
+}
+
+void DesktopPetManager::setFormation(FormationMode mode, const QString& leaderRoleId)
+{
+    formationMode_ = mode;
+    formationLeaderId_ = (mode == FormationMode::None) ? QString{} : leaderRoleId;
+    formationOffsets_.clear();
+    formationFollowStates_.clear();
+    formationDraggedRoleId_.clear();
+    formationFollowTimer_.stop();
+    formationRestoreTimer_.stop();
+    pendingFormationRestoreAfterTransit_ = false;
+    pendingSpaceTransitCount_ = 0;
+    if (mode == FormationMode::None) {
+        for (const auto& pet : pets_) {
+            pet->setFormationHold(false);
+            if (pet->window().isVisible()) {
+                pet->clampToScreen();
+            }
+        }
+        return;
+    }
+    updateFormationPositions(true);
+}
+
+void DesktopPetManager::cycleFormation(const QString& leaderRoleId)
+{
+    FormationMode next = FormationMode::Line;
+    if (formationLeaderId_ == leaderRoleId || formationMode_ >= FormationMode::EdgeBottom) {
+        switch (formationMode_) {
+        case FormationMode::None:          next = FormationMode::Line; break;
+        case FormationMode::Line:          next = FormationMode::Diamond; break;
+        case FormationMode::Diamond:       next = FormationMode::Square; break;
+        case FormationMode::Square:        next = FormationMode::EdgeBottom; break;
+        case FormationMode::EdgeBottom:    next = FormationMode::EdgeTop; break;
+        case FormationMode::EdgeTop:       next = FormationMode::EdgeLeft; break;
+        case FormationMode::EdgeLeft:      next = FormationMode::EdgeRight; break;
+        case FormationMode::EdgeRight:     next = FormationMode::EdgePerimeter; break;
+        case FormationMode::EdgePerimeter: next = FormationMode::None; break;
+        }
+    }
+    setFormation(next, next == FormationMode::None ? QString{} : leaderRoleId);
+}
+
+void DesktopPetManager::onFormationMemberDragged(const QString& roleId, const QPoint& delta)
+{
+    Q_UNUSED(delta);
+    if (formationMode_ == FormationMode::None || hidden_ || !formationOffsets_.contains(roleId)) {
+        return;
+    }
+    PetInstance* dragged = findPet(roleId);
+    if (!dragged) {
+        return;
+    }
+    formationAnchor_ = dragged->window().visualAnchorGlobal() - formationOffsets_.value(roleId);
+    formationDraggedRoleId_ = roleId;
+    formationFollowStates_.remove(roleId);
+
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    auto& rng = *QRandomGenerator::global();
+
+    QList<PetInstance*> newlyPending;
+    for (const auto& pet : pets_) {
+        if (pet.get() == dragged || !pet->window().isVisible() || pet->window().isDragging()
+            || pet->lockedInPlace() || !formationOffsets_.contains(pet->roleId())) {
+            continue;
+        }
+        if (!formationFollowStates_.value(pet->roleId()).active) {
+            newlyPending.append(pet.get());
+        }
+    }
+
+    if (!newlyPending.isEmpty()) {
+        for (int i = newlyPending.size() - 1; i > 0; --i) {
+            const int j = rng.bounded(i + 1);
+            newlyPending.swapItemsAt(i, j);
+        }
+        const int count = newlyPending.size();
+        for (int rank = 0; rank < count; ++rank) {
+            PetInstance* pet = newlyPending[rank];
+            int personalityDelayBias = 30;
+            double personalitySpeedBias = 0.0;
+            int personalityTurnBias = 0;
+            switch (pet->personality()) {
+            case PetPersonalityPreset::Lively:
+                personalityDelayBias = -40;
+                personalitySpeedBias = 0.20;
+                personalityTurnBias = -35;
+                break;
+            case PetPersonalityPreset::Curious:
+                personalityDelayBias = -10;
+                personalitySpeedBias = 0.10;
+                personalityTurnBias = -15;
+                break;
+            case PetPersonalityPreset::Calm:
+                personalityDelayBias = 130;
+                personalitySpeedBias = -0.22;
+                personalityTurnBias = 85;
+                break;
+            case PetPersonalityPreset::Casual:
+                personalityDelayBias = 35;
+                personalitySpeedBias = 0.0;
+                personalityTurnBias = 25;
+                break;
+            }
+
+            const int reactionDelay = qMax(120, 160 + qMin(rank * 215, 680) + personalityDelayBias + rng.bounded(130));
+            const double bandFrac = (count > 1) ? (double(rank) / double(count - 1)) : 0.5;
+            const double stratifiedSpeed = 2.42 - bandFrac * 1.08 + personalitySpeedBias
+                + (rng.generateDouble() - 0.5) * 0.30;
+
+            auto& st = formationFollowStates_[pet->roleId()];
+            st.dispatchAtMs = nowMs + reactionDelay;
+            st.retargetIntervalMs = qBound(220, 250 + qMin(rank * 75, 225) + personalityTurnBias + rng.bounded(110), 620);
+            st.nextRetargetAtMs = st.dispatchAtMs;
+            st.speedScale = qBound(1.18, stratifiedSpeed, 2.58);
+            st.hasDispatched = false;
+            st.active = true;
+        }
+    }
+
+    if (!formationFollowTimer_.isActive()) {
+        formationFollowTimer_.start();
+    }
+}
+
+void DesktopPetManager::onFormationMemberDragFinished(const QString& roleId)
+{
+    if (formationMode_ == FormationMode::None || !formationOffsets_.contains(roleId)) {
+        return;
+    }
+    if (PetInstance* dragged = findPet(roleId)) {
+        formationAnchor_ = dragged->window().visualAnchorGlobal() - formationOffsets_.value(roleId);
+        dragged->saveState(true);
+    }
+    if (formationDraggedRoleId_ == roleId) {
+        formationDraggedRoleId_.clear();
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    auto& rng = *QRandomGenerator::global();
+    for (auto it = formationFollowStates_.begin(); it != formationFollowStates_.end(); ++it) {
+        if (it->active && it->hasDispatched) {
+            it->nextRetargetAtMs = qMin(it->nextRetargetAtMs, nowMs + 70 + rng.bounded(190));
+        }
+    }
+    if (!formationFollowStates_.isEmpty() && !formationFollowTimer_.isActive()) {
+        formationFollowTimer_.start();
+    }
+}
+
+void DesktopPetManager::tickFormationFollow()
+{
+    if (formationMode_ == FormationMode::None || hidden_) {
+        formationFollowStates_.clear();
+        formationDraggedRoleId_.clear();
+        formationFollowTimer_.stop();
+        return;
+    }
+    PetInstance* draggedPet = !formationDraggedRoleId_.isEmpty() ? findPet(formationDraggedRoleId_) : nullptr;
+    PetInstance* refPet = draggedPet ? draggedPet : findPet(formationLeaderId_);
+    if (!refPet && !pets_.empty()) {
+        refPet = pets_.front().get();
+    }
+    const QScreen* screen = (refPet && refPet->window().screen()) ? refPet->window().screen() : QGuiApplication::primaryScreen();
+    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1440, 900);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool dragging = !formationDraggedRoleId_.isEmpty();
+    const bool edgeReflow = formationEdgeReflow();
+
+    QHash<PetInstance*, QPointF> idealAnchors;
+    for (const auto& pet : pets_) {
+        const QString& id = pet->roleId();
+        if (!pet->window().isVisible() || pet->lockedInPlace() || !formationOffsets_.contains(id)) {
+            continue;
+        }
+        if (pet.get() == draggedPet) {
+            idealAnchors.insert(pet.get(), pet->window().visualAnchorGlobal());
+        } else {
+            idealAnchors.insert(pet.get(), formationAnchor_ + formationOffsets_.value(id));
+        }
+    }
+    const QHash<PetInstance*, QPointF> resolvedAnchors = edgeReflow
+        ? applySoftBallEdgeReflow(idealAnchors, area, draggedPet)
+        : idealAnchors;
+
+    bool anyPending = false;
+    for (const auto& pet : pets_) {
+        const QString& id = pet->roleId();
+        if (!formationFollowStates_.contains(id)) {
+            continue;
+        }
+        auto& st = formationFollowStates_[id];
+        if (!st.active || !pet->window().isVisible() || pet->window().isDragging()
+            || pet->lockedInPlace() || !formationOffsets_.contains(id)) {
+            st.active = false;
+            continue;
+        }
+        if (nowMs < st.dispatchAtMs) {
+            anyPending = true;
+            continue;
+        }
+        const QPointF targetAnchor = resolvedAnchors.value(pet.get(), formationAnchor_ + formationOffsets_.value(id));
+        const QPointF targetTopLeft = targetAnchor - pet->window().visualAnchorOffset();
+
+        const double deltaFromLast = st.hasDispatched ? QLineF(st.lastTargetTopLeft, targetTopLeft).length() : 1e9;
+        const double distToGoal = QLineF(QPointF(pet->window().pos()), targetTopLeft).length();
+        const bool canRetargetNow = (nowMs >= st.nextRetargetAtMs);
+
+        if (!st.hasDispatched
+            || (canRetargetNow && dragging && deltaFromLast >= 28.0)
+            || (canRetargetNow && !dragging && (deltaFromLast >= 3.0 || (!pet->isDirectedMoving() && distToGoal >= 3.0)))) {
+            pet->moveToFormationTarget(targetTopLeft, st.speedScale, true);
+            st.lastTargetTopLeft = targetTopLeft;
+            st.hasDispatched = true;
+            st.nextRetargetAtMs = nowMs + st.retargetIntervalMs;
+        }
+
+        if (dragging || !canRetargetNow || pet->isDirectedMoving() || distToGoal >= 3.0) {
+            anyPending = true;
+        } else {
+            st.active = false;
+            pet->saveState(true);
+        }
+    }
+
+    if (!anyPending && !dragging) {
+        formationFollowStates_.clear();
+        formationFollowTimer_.stop();
+    }
+}
+
+void DesktopPetManager::onFormationMemberTethered(const QString& roleId, const QPointF& targetCenter)
+{
+    PetInstance* pet = findPet(roleId);
+    if (!pet || pet->lockedInPlace()) {
+        return;
+    }
+    if (formationMode_ != FormationMode::None && formationOffsets_.contains(roleId)) {
+        formationFollowStates_.remove(roleId);
+        const QPointF topLeft = targetCenter - QPointF(pet->window().width() / 2.0, pet->window().height() / 2.0);
+        const QPointF targetAnchor = topLeft + pet->window().visualAnchorOffset();
+        formationOffsets_[roleId] = targetAnchor - formationAnchor_;
+        pet->moveToFormationTarget(topLeft, 1.95, true);
+        return;
+    }
+    pet->moveToTetherTarget(targetCenter, 1.35);
+}
+
+void DesktopPetManager::updateFormationPositions(bool immediate)
+{
+    if (formationMode_ == FormationMode::None || hidden_ || pets_.empty()) {
+        return;
+    }
+    PetInstance* centerPet = findPet(formationLeaderId_);
+    if (!centerPet || !centerPet->window().isVisible()) {
+        for (const auto& p : pets_) {
+            if (p->window().isVisible()) {
+                centerPet = p.get();
+                formationLeaderId_ = p->roleId();
+                break;
+            }
+        }
+    }
+    if (!centerPet) {
+        setFormation(FormationMode::None, {});
+        return;
+    }
+
+    const QScreen* screen = centerPet->window().screen() ? centerPet->window().screen() : QGuiApplication::primaryScreen();
+    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1440, 900);
+    const bool edgeReflow = formationEdgeReflow();
+
+    formationOffsets_.clear();
+    formationFollowStates_.clear();
+
+    QList<PetInstance*> allActive;
+    QList<PetInstance*> followers;
+    double maxVisW = centerPet->window().visualSize().width();
+    double maxVisH = centerPet->window().visualSize().height();
+    if (!centerPet->lockedInPlace()) {
+        allActive.append(centerPet);
+    }
+    for (const auto& pet : pets_) {
+        if (pet.get() == centerPet || !pet->window().isVisible() || pet->lockedInPlace()) {
+            continue;
+        }
+        followers.append(pet.get());
+        allActive.append(pet.get());
+        const QSizeF vs = pet->window().visualSize();
+        maxVisW = qMax(maxVisW, vs.width());
+        maxVisH = qMax(maxVisH, vs.height());
+    }
+    if (allActive.isEmpty()) {
+        return;
+    }
+
+    auto dispatchAll = [&](const QHash<PetInstance*, QPointF>& idealAnchors, PetInstance* fixedPet = nullptr) {
+        formationAnchor_ = idealAnchors.value(centerPet, centerPet->window().visualAnchorGlobal());
+        for (auto it = idealAnchors.constBegin(); it != idealAnchors.constEnd(); ++it) {
+            formationOffsets_.insert(it.key()->roleId(), it.value() - formationAnchor_);
+        }
+        const QHash<PetInstance*, QPointF> actualAnchors = edgeReflow
+            ? applySoftBallEdgeReflow(idealAnchors, area, fixedPet)
+            : idealAnchors;
+        for (auto it = actualAnchors.constBegin(); it != actualAnchors.constEnd(); ++it) {
+            PetInstance* p = it.key();
+            const QPointF anchor = it.value();
+            p->setFormationHold(true);
+            const QPointF topLeft = anchor - p->window().visualAnchorOffset();
+            if (immediate || QLineF(p->window().visualAnchorGlobal(), anchor).length() >= 8.0) {
+                p->moveToFormationTarget(topLeft, sampleFormationSpeedScale(*p), true);
+            }
+        }
+    };
+
+    const bool isBoundaryMode = (formationMode_ >= FormationMode::EdgeBottom);
+    if (isBoundaryMode) {
+        const double hGap = 22.0;
+        const double vGap = 18.0;
+        const double pad = 8.0;
+        QHash<PetInstance*, QPointF> anchors;
+
+        auto placeHorizontalLine = [&](const QList<PetInstance*>& rowPets, double centerX, double visualY, bool alignTop) {
+            if (rowPets.isEmpty()) return;
+            double totalW = 0.0;
+            for (int i = 0; i < rowPets.size(); ++i) {
+                totalW += rowPets[i]->window().visualSize().width();
+                if (i > 0) totalW += hGap;
+            }
+            double cursorX = centerX - totalW * 0.5;
+            for (PetInstance* p : rowPets) {
+                const QRectF vr = p->window().visualRectInWindow();
+                const QPointF ao = p->window().visualAnchorOffset();
+                const double anchorX = cursorX + vr.width() * 0.5;
+                const double topLeftY = alignTop ? (visualY - vr.top()) : (visualY - vr.bottom());
+                const double anchorY = topLeftY + ao.y();
+                anchors.insert(p, QPointF(anchorX, anchorY));
+                cursorX += vr.width() + hGap;
+            }
+        };
+
+        auto placeVerticalLine = [&](const QList<PetInstance*>& colPets, double visualX, double centerY, bool alignLeft) {
+            if (colPets.isEmpty()) return;
+            double totalH = 0.0;
+            for (int i = 0; i < colPets.size(); ++i) {
+                totalH += colPets[i]->window().visualSize().height();
+                if (i > 0) totalH += vGap;
+            }
+            double cursorY = centerY - totalH * 0.5;
+            for (PetInstance* p : colPets) {
+                const QRectF vr = p->window().visualRectInWindow();
+                const QPointF ao = p->window().visualAnchorOffset();
+                const double topLeftX = alignLeft ? (visualX - vr.left()) : (visualX - vr.right());
+                const double topLeftY = cursorY - vr.top();
+                anchors.insert(p, QPointF(topLeftX + ao.x(), topLeftY + ao.y()));
+                cursorY += vr.height() + vGap;
+            }
+        };
+
+        if (formationMode_ == FormationMode::EdgeBottom) {
+            placeHorizontalLine(allActive, area.center().x(), area.bottom() - pad, false);
+        } else if (formationMode_ == FormationMode::EdgeTop) {
+            placeHorizontalLine(allActive, area.center().x(), area.top() + pad, true);
+        } else if (formationMode_ == FormationMode::EdgeLeft) {
+            placeVerticalLine(allActive, area.left() + pad, area.center().y(), true);
+        } else if (formationMode_ == FormationMode::EdgeRight) {
+            placeVerticalLine(allActive, area.right() - pad, area.center().y(), false);
+        } else if (formationMode_ == FormationMode::EdgePerimeter) {
+            const double usableW = qMax(120.0, double(area.width()) - maxVisW * 2.0 - pad * 4.0);
+            const double usableH = qMax(120.0, double(area.height()) - maxVisH * 2.0 - pad * 4.0);
+            const int capH = qMax(1, int(std::floor((usableW + hGap) / (maxVisW + hGap))));
+            const int capV = qMax(1, int(std::floor((usableH + vGap) / (maxVisH + vGap))));
+            QList<PetInstance*> edges[4];
+            const int caps[4] = {capH, capV, capH, capV};
+            for (int i = 0; i < allActive.size(); ++i) {
+                int bestEdge = i % 4;
+                double bestFill = 1e9;
+                for (int e = 0; e < 4; ++e) {
+                    const double fill = double(edges[e].size()) / double(caps[e]);
+                    if (fill < bestFill - 1e-6) {
+                        bestFill = fill;
+                        bestEdge = e;
+                    }
+                }
+                edges[bestEdge].append(allActive[i]);
+            }
+            placeHorizontalLine(edges[0], area.center().x(), area.bottom() - pad, false);
+            placeVerticalLine(edges[1], area.right() - pad, area.center().y(), false);
+            placeHorizontalLine(edges[2], area.center().x(), area.top() + pad, true);
+            placeVerticalLine(edges[3], area.left() + pad, area.center().y(), true);
+        }
+        dispatchAll(anchors);
+        return;
+    }
+
+    if (followers.isEmpty()) {
+        centerPet->setFormationHold(true);
+        centerPet->cancelFormationMotion();
+        formationAnchor_ = centerPet->window().visualAnchorGlobal();
+        formationOffsets_.insert(centerPet->roleId(), QPointF(0.0, 0.0));
+        return;
+    }
+
+    const double gapPx = 24.0;
+    const double stepX = qMax(96.0, maxVisW + 26.0);
+    const double stepY = qMax(96.0, maxVisH + 24.0);
+
+    QHash<PetInstance*, QPointF> relOffsets;
+    relOffsets.insert(centerPet, QPointF(0.0, 0.0));
+
+    if (formationMode_ == FormationMode::Line) {
+        double rightEdge = centerPet->window().visualSize().width() * 0.5;
+        double leftEdge = -centerPet->window().visualSize().width() * 0.5;
+        for (int i = 0; i < followers.size(); ++i) {
+            const double halfW = followers[i]->window().visualSize().width() * 0.5;
+            if (i % 2 == 0) {
+                const double x = rightEdge + gapPx + halfW;
+                relOffsets.insert(followers[i], QPointF(x, 0.0));
+                rightEdge = x + halfW;
+            } else {
+                const double x = leftEdge - gapPx - halfW;
+                relOffsets.insert(followers[i], QPointF(x, 0.0));
+                leftEdge = x - halfW;
+            }
+        }
+    } else if (formationMode_ == FormationMode::Diamond) {
+        QList<QPointF> slotsList;
+        for (int ring = 1; slotsList.size() < followers.size(); ++ring) {
+            for (int dy = -ring; dy <= ring; ++dy) {
+                const int dx = ring - qAbs(dy);
+                if (dx == 0) {
+                    slotsList.append(QPointF(0.0, dy * stepY));
+                } else {
+                    slotsList.append(QPointF(-dx * stepX, dy * stepY));
+                    slotsList.append(QPointF(dx * stepX, dy * stepY));
+                }
+            }
+        }
+        for (int i = 0; i < followers.size(); ++i) {
+            relOffsets.insert(followers[i], slotsList[i]);
+        }
+    } else if (formationMode_ == FormationMode::Square) {
+        QList<QPointF> slotsList;
+        for (int ring = 1; slotsList.size() < followers.size(); ++ring) {
+            for (int dy = -ring; dy <= ring; ++dy) {
+                for (int dx = -ring; dx <= ring; ++dx) {
+                    if (qMax(qAbs(dx), qAbs(dy)) == ring) {
+                        slotsList.append(QPointF(dx * stepX, dy * stepY));
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < followers.size(); ++i) {
+            relOffsets.insert(followers[i], slotsList[i]);
+        }
+    }
+
+    QPointF baseAnchor = centerPet->window().visualAnchorGlobal();
+    double shiftX = 0.0;
+    double shiftY = 0.0;
+    if (!edgeReflow) {
+        double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+        for (auto it = relOffsets.constBegin(); it != relOffsets.constEnd(); ++it) {
+            PetInstance* p = it.key();
+            const QPointF anchor = baseAnchor + it.value();
+            const QPointF topLeft = anchor - p->window().visualAnchorOffset();
+            const QRectF vr = p->window().visualRectInWindow().translated(topLeft);
+            minX = qMin(minX, vr.left());
+            maxX = qMax(maxX, vr.right());
+            minY = qMin(minY, vr.top());
+            maxY = qMax(maxY, vr.bottom());
+        }
+        const double pad = 10.0;
+        const double totalW = maxX - minX;
+        const double totalH = maxY - minY;
+        if (totalW <= area.width() - pad * 2.0) {
+            if (minX < area.left() + pad) shiftX = (area.left() + pad) - minX;
+            else if (maxX > area.right() - pad) shiftX = (area.right() - pad) - maxX;
+        } else {
+            shiftX = area.center().x() - (minX + maxX) * 0.5;
+        }
+        if (totalH <= area.height() - pad * 2.0) {
+            if (minY < area.top() + pad) shiftY = (area.top() + pad) - minY;
+            else if (maxY > area.bottom() - pad) shiftY = (area.bottom() - pad) - maxY;
+        } else {
+            shiftY = area.center().y() - (minY + maxY) * 0.5;
+        }
+    }
+
+    const QPointF shiftedAnchor = baseAnchor + QPointF(shiftX, shiftY);
+    QHash<PetInstance*, QPointF> finalAnchors;
+    for (auto it = relOffsets.constBegin(); it != relOffsets.constEnd(); ++it) {
+        finalAnchors.insert(it.key(), shiftedAnchor + it.value());
+    }
+    dispatchAll(finalAnchors, edgeReflow ? centerPet : nullptr);
+}
+
+void DesktopPetManager::tickFlockCoordinator()
+{
+    if (hidden_ || pets_.size() < 2 || formationMode_ != FormationMode::None) {
+        return;
+    }
+    if (!multiPetFlockEnabled()) {
+        return;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    blackboard_.pruneExpired(nowMs);
+
+    QList<QRectF> exclusions;
+    QString speaker;
+    for (const auto& pet : pets_) {
+        blackboard_.upsertSlot(pet->buildSlotRecord());
+        exclusions.append(pet->activeExclusionRects());
+        if (speaker.isEmpty() && pet->isBusyOrSpeaking()) {
+            speaker = pet->roleId();
+        }
+        if (pet->isResting() && pet->activityPercent() < 48.0 && pet->effectiveRhythm() != EffectiveRhythm::Focus) {
+            BehaviorAd napAd;
+            napAd.id = QStringLiteral("nap:%1").arg(pet->roleId());
+            napAd.kind = AdKind::PetNap;
+            napAd.sourceRoleId = pet->roleId();
+            napAd.position = QPointF(pet->window().frameGeometry().center());
+            napAd.radius = 280.0;
+            napAd.maxSlots = 1;
+            napAd.expiresAtMs = nowMs + 9000;
+            blackboard_.publishAd(napAd);
+        }
+    }
+    blackboard_.setExclusionRects(exclusions);
+    blackboard_.setActiveSpeaker(speaker);
+
+    if (focus_.quiet() || QApplication::activeModalWidget() || QApplication::activePopupWidget()) {
+        return;
+    }
+
+    auto& rng = *QRandomGenerator::global();
+
+    const auto passBys = blackboard_.detectPassByPairs(nowMs, 28000);
+    for (const auto& pair : passBys) {
+        auto* a = findPet(pair.firstRoleId);
+        auto* b = findPet(pair.secondRoleId);
+        if (!a || !b) {
+            continue;
+        }
+        a->reactToPassBy(b->personality());
+        b->reactToPassBy(a->personality());
+        if (speaker.isEmpty() && nowMs - lastMicroBubbleMs_ >= 90000 && rng.generateDouble() < 0.35) {
+            lastMicroBubbleMs_ = nowMs;
+            const QString lineA = a->personality() == PetPersonalityPreset::Calm
+                ? QStringLiteral("（微微颔首）")
+                : (a->personality() == PetPersonalityPreset::Lively
+                    ? QStringLiteral("（顺路蹭了蹭）")
+                    : QStringLiteral("（打了个照面）"));
+            const QString lineB = b->personality() == PetPersonalityPreset::Calm
+                ? QStringLiteral("（轻轻点头回应）")
+                : QStringLiteral("（歪头笑了笑）");
+            a->saySocialMicroLine(lineA);
+            const QPointer<PetInstance> guardedB(b);
+            QTimer::singleShot(1350, this, [this, guardedB, lineB] {
+                if (guardedB && !focus_.quiet() && blackboard_.activeSpeaker().isEmpty()) {
+                    guardedB->saySocialMicroLine(lineB);
+                }
+            });
+        }
+    }
+
+    const qint64 leaderIntervalMs = qMax(8000LL, static_cast<qint64>(behaviorTuning().flockLeaderIntervalSec) * 1000LL);
+    if (blackboard_.currentLeader(nowMs).isEmpty() && nowMs - lastLeaderAttemptMs_ >= leaderIntervalMs) {
+        lastLeaderAttemptMs_ = nowMs;
+        PetInstance* bestLeader = nullptr;
+        double bestScore = 0.35;
+        for (const auto& pet : pets_) {
+            if (!pet->window().isVisible() || !pet->roaming() || pet->isBusyOrSpeaking()
+                || pet->effectiveRhythm() == EffectiveRhythm::Focus) {
+                continue;
+            }
+            const auto traits = personalityTraits(pet->personality());
+            const double score = traits.initiative * (0.4 + 0.6 * (pet->activityPercent() / 100.0))
+                               + rng.generateDouble() * 0.25;
+            if (score > bestScore) {
+                bestScore = score;
+                bestLeader = pet.get();
+            }
+        }
+        if (bestLeader && rng.generateDouble() < 0.45) {
+            if (const auto* screen = bestLeader->window().screen()) {
+                const QRect work = screen->availableGeometry();
+                const QRectF bounds(work.topLeft(), (work.size() - bestLeader->window().size()).expandedTo(QSize(0, 0)));
+                const double selfR = personalityTraits(bestLeader->personality()).personalSpacePx;
+                const QPointF destTopLeft = DesktopSpatialPlanner::sampleInfluenceSlot(
+                    bounds, QSizeF(bestLeader->window().size()), blackboard_.slotsMap(),
+                    blackboard_.exclusionRects(), bestLeader->roleId(), selfR, rng);
+                const QPointF destCenter = destTopLeft + QPointF(bestLeader->window().width() / 2.0,
+                                                                 bestLeader->window().height() / 2.0);
+                if (blackboard_.tryClaimLeader(bestLeader->roleId(), destCenter, nowMs, 10000)) {
+                    bestLeader->moveToFlockTarget(destTopLeft);
+                    BehaviorAd migrateAd;
+                    migrateAd.id = QStringLiteral("migrate:%1:%2").arg(bestLeader->roleId()).arg(nowMs / 1000);
+                    migrateAd.kind = AdKind::LeaderMigrate;
+                    migrateAd.sourceRoleId = bestLeader->roleId();
+                    migrateAd.position = destCenter;
+                    migrateAd.radius = 900.0;
+                    migrateAd.maxSlots = qMax(1, static_cast<int>(pets_.size()) - 1);
+                    migrateAd.expiresAtMs = nowMs + 8500;
+                    blackboard_.publishAd(migrateAd);
+                }
+            }
+        }
+    }
+
+    for (const auto& pet : pets_) {
+        if (!pet->window().isVisible() || !pet->roaming() || pet->isBusyOrSpeaking() || pet->isDirectedMoving()
+            || pet->effectiveRhythm() == EffectiveRhythm::Focus) {
+            continue;
+        }
+        const auto claimed = blackboard_.claimBestAd(pet->roleId(), nowMs, rng);
+        if (!claimed) {
+            continue;
+        }
+        const auto traits = personalityTraits(pet->personality());
+        if (claimed->kind == AdKind::UserChat && pet->personality() == PetPersonalityPreset::Calm) {
+            pet->window().playListenAck();
+            continue;
+        }
+        if (const auto* screen = pet->window().screen()) {
+            const QRect work = screen->availableGeometry();
+            const QRectF bounds(work.topLeft(), (work.size() - pet->window().size()).expandedTo(QSize(0, 0)));
+            const double prefDist = qMax(traits.personalSpacePx, 95.0);
+            const QPointF slotTopLeft = DesktopSpatialPlanner::sampleCompanionSlot(
+                bounds, QSizeF(pet->window().size()), claimed->position, prefDist,
+                blackboard_.slotsMap(), blackboard_.exclusionRects(), pet->roleId(), traits.personalSpacePx, rng);
+            pet->moveToFlockTarget(slotTopLeft);
+        }
+    }
+
+    maybeTriggerAiBanter(nowMs);
+}
+
+void DesktopPetManager::maybeTriggerAiBanter(qint64 nowMs)
+{
+    if (!multiPetAiBanterEnabled() || aiBanterInProgress_ || pets_.size() < 2
+        || !blackboard_.activeSpeaker().isEmpty() || focus_.quiet()) {
+        return;
+    }
+    const qint64 banterCooldownMs = qMax(3LL, static_cast<qint64>(behaviorTuning().multiPetBanterCooldownMin)) * 60LL * 1000LL;
+    if (lastAiBanterMs_ != 0 && nowMs - lastAiBanterMs_ < banterCooldownMs) {
+        return;
+    }
+    QList<PetInstance*> eligible;
+    for (const auto& pet : pets_) {
+        if (pet->window().isVisible() && !pet->isBusyOrSpeaking()
+            && pet->effectiveRhythm() != EffectiveRhythm::Focus && pet->activityPercent() >= 45.0) {
+            eligible.append(pet.get());
+        }
+    }
+    if (eligible.size() < 2) {
+        return;
+    }
+    auto& rng = *QRandomGenerator::global();
+    if (rng.generateDouble() > 0.002) {
+        return;
+    }
+    std::sort(eligible.begin(), eligible.end(), [](PetInstance* a, PetInstance* b) {
+        return personalityTraits(a->personality()).initiative > personalityTraits(b->personality()).initiative;
+    });
+    PetInstance* initiator = eligible.at(0);
+    PetInstance* responder = eligible.at(1 + rng.bounded(eligible.size() - 1));
+    if (!initiator || !responder || initiator == responder) {
+        return;
+    }
+    const QString promptA = QStringLiteral(
+        "同屏的另一位桌面伙伴「%1」就在你旁边。请完全以你的角色口吻，自然地对「%1」随口搭一句话（例如打招呼、评价当下氛围或轻声提醒），"
+        "不超过 28 个字，仅输出一句角色会说的话。").arg(responder->roleName());
+
+    aiBanterInProgress_ = true;
+    lastAiBanterMs_ = nowMs;
+    const QPointer<PetInstance> guardedResponder(responder);
+    const QString initiatorName = initiator->roleName();
+    const bool started = initiator->startAiBanter(promptA, [this, guardedResponder, initiatorName](const QString& lineA) {
+        if (!guardedResponder || lineA.trimmed().isEmpty() || focus_.quiet()) {
+            aiBanterInProgress_ = false;
+            return;
+        }
+        QTimer::singleShot(2600, this, [this, guardedResponder, initiatorName, lineA] {
+            if (!guardedResponder || focus_.quiet() || guardedResponder->isBusyOrSpeaking()) {
+                aiBanterInProgress_ = false;
+                return;
+            }
+            const QString promptB = QStringLiteral(
+                "同屏的桌面伙伴「%1」刚刚对你说了：「%2」。请完全以你的角色口吻简短回应一句，不超过 28 个字，仅输出一句角色会说的话。")
+                .arg(initiatorName, lineA.left(120));
+            if (!guardedResponder->startAiBanter(promptB, [this](const QString&) {
+                    aiBanterInProgress_ = false;
+                })) {
+                aiBanterInProgress_ = false;
+            }
+        });
+    });
+    if (!started) {
+        aiBanterInProgress_ = false;
+    }
+}
+
 void DesktopPetManager::populateAppSettingsMenu(QMenu& settingsMenu, QWidget* dialogParent)
 {
     settingsMenu.setToolTipsVisible(true);
+    const QPointer<QWidget> tuningAnchor(dialogParent);
+    auto* tuningAction = settingsMenu.addAction(QStringLiteral("行为与频率详细参数…"));
+    tuningAction->setToolTip(QStringLiteral("集中调整活跃值恢复/消耗速率、移动频率与速度、主动搭话间隔及多宠联动节奏，支持一键预设与实时生效"));
+    connect(tuningAction, &QAction::triggered, &settingsMenu, [this, tuningAnchor] {
+        openBehaviorTuningDialog(tuningAnchor.data());
+    });
+    settingsMenu.addSeparator();
+
     auto* showMeterAction = settingsMenu.addAction(QCoreApplication::translate("DesktopMenu", "显示活力条"));
     showMeterAction->setCheckable(true);
     showMeterAction->setToolTip(QStringLiteral("取消勾选后，悬停、点击或投喂桌宠时均不再浮现活力条"));
@@ -2715,6 +4753,98 @@ void DesktopPetManager::populateAppSettingsMenu(QMenu& settingsMenu, QWidget* di
     });
     settingsMenu.addSeparator();
 
+    auto* chatWaitHeader = settingsMenu.addAction(QStringLiteral("对话等待反馈（可选）"));
+    chatWaitHeader->setEnabled(false);
+    auto* roleCueAction = settingsMenu.addAction(QStringLiteral("长等待时显示角色思考提示"));
+    roleCueAction->setCheckable(true);
+    roleCueAction->setToolTip(QStringLiteral("等待超过 1.6 秒未出首字时，在思考气泡轻柔显示如「（略作思索）」，正式回复到达即替换且不写入聊天记录"));
+    auto* sendSoundAction = settingsMenu.addAction(QStringLiteral("发送消息轻提示音"));
+    sendSoundAction->setCheckable(true);
+    sendSoundAction->setToolTip(QStringLiteral("回车发送消息时播放一声轻柔系统提示音，免打扰时自动静音"));
+    const auto syncChatFeedbackMenu = [this, roleCueAction, sendSoundAction] {
+        QSignalBlocker b1(roleCueAction);
+        roleCueAction->setChecked(chatRoleWaitCue());
+        QSignalBlocker b2(sendSoundAction);
+        sendSoundAction->setChecked(chatSendSound());
+    };
+    syncChatFeedbackMenu();
+    connect(&settingsMenu, &QMenu::aboutToShow, &settingsMenu, syncChatFeedbackMenu);
+    connect(roleCueAction, &QAction::triggered, &settingsMenu, [this](bool on) {
+        setChatRoleWaitCue(on);
+    });
+    connect(sendSoundAction, &QAction::triggered, &settingsMenu, [this](bool on) {
+        setChatSendSound(on);
+    });
+    settingsMenu.addSeparator();
+
+    auto* flockHeader = settingsMenu.addAction(QStringLiteral("多宠协作与联动"));
+    flockHeader->setEnabled(false);
+    auto* flockToggle = settingsMenu.addAction(QStringLiteral("启用多宠群体协作与微联动"));
+    flockToggle->setCheckable(true);
+    flockToggle->setToolTip(QStringLiteral("开启后，多只桌宠会自动保持个人空间不重叠、偶发结伴巡游、擦肩打招呼并避开活跃聊天气泡"));
+    auto* banterToggle = settingsMenu.addAction(QStringLiteral("允许桌宠间 AI 偶尔搭话（1 来 1 回）"));
+    banterToggle->setCheckable(true);
+    banterToggle->setToolTip(QStringLiteral("空闲且非专注时，每隔 20 分钟以上偶尔触发一次双宠 1 来 1 回简短角色对话（共享单麦锁，不抢麦）"));
+    const auto syncFlockMenu = [this, flockToggle, banterToggle] {
+        QSignalBlocker b1(flockToggle);
+        flockToggle->setChecked(multiPetFlockEnabled());
+        QSignalBlocker b2(banterToggle);
+        banterToggle->setChecked(multiPetAiBanterEnabled());
+        banterToggle->setEnabled(multiPetFlockEnabled());
+    };
+    syncFlockMenu();
+    connect(&settingsMenu, &QMenu::aboutToShow, &settingsMenu, syncFlockMenu);
+    connect(flockToggle, &QAction::triggered, &settingsMenu, [this, banterToggle](bool on) {
+        setMultiPetFlockEnabled(on);
+        banterToggle->setEnabled(on);
+    });
+    connect(banterToggle, &QAction::triggered, &settingsMenu, [this](bool on) {
+        setMultiPetAiBanterEnabled(on);
+    });
+    settingsMenu.addSeparator();
+
+    auto* voicePoolHeader = settingsMenu.addAction(QStringLiteral("本机千问语音调度"));
+    voicePoolHeader->setEnabled(false);
+    auto* idleUnloadToggle = settingsMenu.addAction(QStringLiteral("闲置自动释放千问模型（10 分钟省内存）"));
+    idleUnloadToggle->setCheckable(true);
+    idleUnloadToggle->setToolTip(QStringLiteral("关闭时保持 1 个常驻模型以实现秒级开口（默认）；开启后连续 10 分钟无人说话会自动释放模型省内存，下次对话自动唤醒"));
+
+    auto* maxWorkersMenu = settingsMenu.addMenu(QStringLiteral("千问并发模型上限"));
+    maxWorkersMenu->setToolTipsVisible(true);
+    auto* workerGroup = new QActionGroup(maxWorkersMenu);
+    auto* w1 = maxWorkersMenu->addAction(QStringLiteral("1 个模型（省内存 · 串行有序播放，默认）"));
+    auto* w2 = maxWorkersMenu->addAction(QStringLiteral("2 个模型（支持 2 只桌宠同时聊天）"));
+    auto* w3 = maxWorkersMenu->addAction(QStringLiteral("3 个模型（支持 3 只桌宠同时聊天 · 需较大内存）"));
+    w1->setData(1);
+    w2->setData(2);
+    w3->setData(3);
+    w1->setToolTip(QStringLiteral("所有桌宠共享 1 个千问模型，按顺序轮流发声，内存占用最低"));
+    w2->setToolTip(QStringLiteral("平时只保留 1 个待机，多只桌宠同时聊天时自动临时扩容至 2 个，闲置 3 分钟后自动回收"));
+    w3->setToolTip(QStringLiteral("平时只保留 1 个待机，高峰时自动临时扩容至 3 个，闲置 3 分钟后自动回收（建议 24GB+ 内存）"));
+    for (auto* act : {w1, w2, w3}) {
+        act->setCheckable(true);
+        workerGroup->addAction(act);
+    }
+    const auto syncVoicePoolMenu = [this, idleUnloadToggle, workerGroup] {
+        QSignalBlocker b(idleUnloadToggle);
+        idleUnloadToggle->setChecked(qwenIdleUnloadEnabled());
+        const int cap = qwenMaxWorkers();
+        for (QAction* act : workerGroup->actions()) {
+            act->setChecked(act->data().toInt() == cap);
+        }
+    };
+    syncVoicePoolMenu();
+    connect(&settingsMenu, &QMenu::aboutToShow, &settingsMenu, syncVoicePoolMenu);
+    connect(idleUnloadToggle, &QAction::triggered, &settingsMenu, [this](bool on) {
+        setQwenIdleUnloadEnabled(on);
+    });
+    connect(workerGroup, &QActionGroup::triggered, &settingsMenu, [this](QAction* selected) {
+        if (selected) {
+            setQwenMaxWorkers(selected->data().toInt());
+        }
+    });
+    settingsMenu.addSeparator();
+
     auto* transitHeader = settingsMenu.addAction(QStringLiteral("跨桌面进入动作"));
     transitHeader->setEnabled(false);
 
@@ -2750,20 +4880,45 @@ void DesktopPetManager::populateAppSettingsMenu(QMenu& settingsMenu, QWidget* di
     const QPointer<QWidget> anchor(dialogParent);
     auto* loginItem = settingsMenu.addAction(QCoreApplication::translate("DesktopMenu", "登录时启动 AuraPet"));
     loginItem->setCheckable(true);
-    const auto refreshLogin = [loginItem] {
-        const auto state = loginItemState();
-        loginItem->setEnabled(state != LoginItemState::Unavailable);
-        loginItem->setChecked(state == LoginItemState::Enabled || state == LoginItemState::NeedsApproval);
+    static LoginItemState cachedLoginState = LoginItemState::Off;
+    static qint64 cachedLoginFetchedMs = 0;
+    static bool loginFetchInFlight = false;
+    const auto applyLoginState = [](QAction* act, LoginItemState state) {
+        if (!act) {
+            return;
+        }
+        QSignalBlocker block(act);
+        act->setEnabled(state != LoginItemState::Unavailable);
+        act->setChecked(state == LoginItemState::Enabled || state == LoginItemState::NeedsApproval);
     };
-    connect(&settingsMenu, &QMenu::aboutToShow, loginItem, refreshLogin);
-    connect(loginItem, &QAction::triggered, loginItem, [anchor, refreshLogin](bool on) {
+    const auto refreshLoginAsync = [loginItem, applyLoginState](bool force) {
+        applyLoginState(loginItem, cachedLoginState);
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (loginFetchInFlight || (!force && cachedLoginFetchedMs != 0 && nowMs - cachedLoginFetchedMs < 10000)) {
+            return;
+        }
+        loginFetchInFlight = true;
+        const QPointer<QAction> guardedAct(loginItem);
+        (void)QtConcurrent::run([guardedAct, applyLoginState] {
+            const auto state = loginItemState();
+            QMetaObject::invokeMethod(qApp, [guardedAct, applyLoginState, state] {
+                cachedLoginState = state;
+                cachedLoginFetchedMs = QDateTime::currentMSecsSinceEpoch();
+                loginFetchInFlight = false;
+                applyLoginState(guardedAct.data(), state);
+            }, Qt::QueuedConnection);
+        });
+    };
+    refreshLoginAsync(false);
+    connect(&settingsMenu, &QMenu::aboutToShow, loginItem, [refreshLoginAsync] { refreshLoginAsync(false); });
+    connect(loginItem, &QAction::triggered, loginItem, [anchor, refreshLoginAsync](bool on) {
         QString error;
         if (!setLoginItem(on, error)) {
             QMessageBox::warning(anchor.data(), QStringLiteral("登录项"), error);
         } else if (on && loginItemState() == LoginItemState::NeedsApproval) {
             openLoginItemSettings();
         }
-        refreshLogin();
+        refreshLoginAsync(true);
     });
 
     auto* notifications = settingsMenu.addAction(QCoreApplication::translate("DesktopMenu", "专注和休息的系统通知"));
@@ -2788,7 +4943,7 @@ void DesktopPetManager::populateAppSettingsMenu(QMenu& settingsMenu, QWidget* di
             });
 }
 
-void DesktopPetManager::setupGlobalMenu(QMenu& target)
+void DesktopPetManager::setupGlobalMenu(QMenu& target, bool isTrayMenu)
 {
     auto* libraryAction = target.addAction(
         menuGlyphIcon(MenuGlyph::Gallery),
@@ -2801,8 +4956,17 @@ void DesktopPetManager::setupGlobalMenu(QMenu& target)
     connect(activePetsMenu, &QMenu::aboutToShow, this, [this, activePetsMenu] {
         activePetsMenu->clear();
         if (pets_.empty()) {
-            auto* emptyAct = activePetsMenu->addAction(QStringLiteral("尚未导入角色 · 点击导入…"));
-            connect(emptyAct, &QAction::triggered, this, [this] { pickAndImportAsset(true); });
+            QString entriesErr;
+            const bool hasRoles = library_.available() && !library_.entries(entriesErr).isEmpty();
+            if (hasRoles) {
+                auto* openLibAct = activePetsMenu->addAction(QStringLiteral("当前未展示桌宠 · 打开角色库…"));
+                connect(openLibAct, &QAction::triggered, this, [this] {
+                    QTimer::singleShot(0, this, [this] { openRoleLibrary(); });
+                });
+            } else {
+                auto* emptyAct = activePetsMenu->addAction(QStringLiteral("尚未导入角色 · 点击导入…"));
+                connect(emptyAct, &QAction::triggered, this, [this] { pickAndImportAsset(true); });
+            }
             return;
         }
         for (const auto& pet : pets_) {
@@ -2909,15 +5073,30 @@ void DesktopPetManager::setupGlobalMenu(QMenu& target)
                 }
             });
 
-    auto* appSettingsMenu = target.addMenu(menuGlyphIcon(MenuGlyph::Settings), QStringLiteral("设置"));
-    populateAppSettingsMenu(*appSettingsMenu);
+    auto* appSettingsAction = target.addAction(menuGlyphIcon(MenuGlyph::Settings), QStringLiteral("偏好设置…"));
+    if (isTrayMenu) {
+        appSettingsAction->setMenuRole(QAction::NoRole);
+    } else {
+        appSettingsAction->setMenuRole(QAction::PreferencesRole);
+        appSettingsAction->setShortcut(QKeySequence::Preferences);
+    }
+    connect(appSettingsAction, &QAction::triggered, this, [this] {
+        QTimer::singleShot(0, this, [this] { openPreferencesDialog(); });
+    });
 
+    if (isTrayMenu) {
+        target.addSeparator();
+    }
     auto* quitAction = target.addAction(
         menuGlyphIcon(MenuGlyph::Quit),
         QCoreApplication::translate("DesktopMenu", "退出 AuraPet"));
-    quitAction->setMenuRole(QAction::QuitRole);
-    quitAction->setShortcut(QKeySequence::Quit);
-    connect(quitAction, &QAction::triggered, qApp, &QApplication::quit);
+    if (isTrayMenu) {
+        quitAction->setMenuRole(QAction::NoRole);
+    } else {
+        quitAction->setMenuRole(QAction::QuitRole);
+        quitAction->setShortcut(QKeySequence::Quit);
+    }
+    connect(quitAction, &QAction::triggered, this, &DesktopPetManager::requestQuit);
 
     applyAuraMenuTheme(target);
 }

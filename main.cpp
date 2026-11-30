@@ -1,6 +1,7 @@
 #include "desktop_application.h"
 #include "desktop_pet_manager.h"
 #include "focus_session.h"
+#include "preferences_dialog.h"
 #include "role_library.h"
 #include "role_package.h"
 #include "settings_store.h"
@@ -13,6 +14,7 @@
 #include <QCommandLineParser>
 #include <QDebug>
 #include <QDir>
+#include <QEvent>
 #include <QFileInfo>
 #include <QIcon>
 #include <QLocale>
@@ -157,6 +159,18 @@ int main(int argc, char* argv[])
     activeManager = &manager;
 
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    HotkeyPreferencesBridge hotkeyBridge;
+    hotkeyBridge.isEnabled = [&] { return settings.value(hotkeysKey, true).toBool(); };
+    hotkeyBridge.setEnabled = [&](bool enabled) {
+        settings.setValue(hotkeysKey, enabled);
+        return hotkeys.setEnabled(enabled);
+    };
+    hotkeyBridge.shortcuts = {
+        {GlobalHotkeys::chord(GlobalHotkeys::Visibility), QStringLiteral("显示／隐藏桌宠")},
+        {GlobalHotkeys::chord(GlobalHotkeys::Focus), QStringLiteral("开始 25 分钟专注")},
+        {GlobalHotkeys::chord(GlobalHotkeys::Quiet), QStringLiteral("切换免打扰")},
+    };
+    manager.setHotkeyPreferencesBridge(hotkeyBridge);
     manager.setHotkeyMenuBuilder([&](QMenu& target) {
         auto* keyMenu = target.addMenu(QStringLiteral("全局快捷键"));
         auto* enabledKeys = keyMenu->addAction(QStringLiteral("启用全局快捷键"));
@@ -199,8 +213,29 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    class AppQuitFilter : public QObject {
+    public:
+        explicit AppQuitFilter(DesktopPetManager& mgr) : mgr_(mgr) {}
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (event->type() == QEvent::Quit) {
+                mgr_.requestQuit();
+                // 只能做清理，不能吞掉 Quit 事件：macOS 上 Qt 的 Cocoa 层要靠这个事件
+                // 判断“应用接受退出”。吞掉后 AppKit 会把终止请求判为取消
+                // （replyToApplicationShouldTerminate:NO），进程会卡在 NSApplication run
+                // 里一直不退出——窗口没了，但 Dock 和菜单栏图标还在。
+                return false;
+            }
+            return QObject::eventFilter(watched, event);
+        }
+    private:
+        DesktopPetManager& mgr_;
+    } quitFilter(manager);
+    app.installEventFilter(&quitFilter);
+
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &manager, [&manager] {
-        manager.saveAllStates();
+        manager.prepareForQuit();
     });
 
 #ifdef Q_OS_MACOS
@@ -208,10 +243,35 @@ int main(int argc, char* argv[])
     appMenuBar.setNativeMenuBar(true);
     auto* petMenu = appMenuBar.addMenu(QCoreApplication::translate("DesktopMenu", "桌宠"));
     manager.setupGlobalMenu(*petMenu);
+
+    QMenu dockMenu;
+    auto* dockLibrary = dockMenu.addAction(QCoreApplication::translate("DesktopMenu", "角色库…"));
+    QObject::connect(dockLibrary, &QAction::triggered, &manager, [&manager] {
+        QTimer::singleShot(0, &manager, [&manager] { manager.openRoleLibrary(); });
+    });
+    auto* dockVisibility = dockMenu.addAction(QCoreApplication::translate("DesktopMenu", "隐藏桌宠"));
+    QObject::connect(dockVisibility, &QAction::triggered, &manager, &DesktopPetManager::toggleDesktopVisibility);
+    auto* dockClickThrough = dockMenu.addAction(QCoreApplication::translate("DesktopMenu", "鼠标穿透"));
+    dockClickThrough->setCheckable(true);
+    QObject::connect(dockClickThrough, &QAction::triggered, &manager, [&manager](bool checked) {
+        manager.setAllClickThrough(checked);
+    });
+    auto* dockPrefs = dockMenu.addAction(QStringLiteral("偏好设置…"));
+    QObject::connect(dockPrefs, &QAction::triggered, &manager, [&manager] {
+        QTimer::singleShot(0, &manager, [&manager] { manager.openPreferencesDialog(); });
+    });
+    QObject::connect(&dockMenu, &QMenu::aboutToShow, &manager, [&manager, dockVisibility, dockClickThrough] {
+        dockVisibility->setText(manager.isDesktopHidden()
+            ? QCoreApplication::translate("DesktopMenu", "显示桌宠")
+            : QCoreApplication::translate("DesktopMenu", "隐藏桌宠"));
+        QSignalBlocker b(dockClickThrough);
+        dockClickThrough->setChecked(manager.anyClickThrough());
+    });
+    dockMenu.setAsDockMenu();
 #endif
 
     QMenu trayMenu;
-    manager.setupGlobalMenu(trayMenu);
+    manager.setupGlobalMenu(trayMenu, true);
     QSystemTrayIcon tray(menuBarIcon(), &app);
     const auto updateTrayStatus = [&] {
         QString status = QStringLiteral("AuraPet");
@@ -240,7 +300,10 @@ int main(int argc, char* argv[])
     if (importingCliPackage) {
         manager.enqueueImport(arguments.constFirst(), false);
     } else if (manager.petCount() == 0) {
-        QTimer::singleShot(150, &manager, [&manager] { manager.promptFirstPetImport(); });
+        QString entriesErr;
+        if (!library.available() || library.entries(entriesErr).isEmpty()) {
+            QTimer::singleShot(150, &manager, [&manager] { manager.promptFirstPetImport(); });
+        }
     }
     app.startFileDelivery();
     return app.exec();

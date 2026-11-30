@@ -50,10 +50,7 @@ QString SettingsStore::activeRole(const QString& fallback) const
 QStringList SettingsStore::activeRoles(const QString& fallback) const
 {
     if (settings_.contains(activeRolesKey)) {
-        const auto list = normalizedRoles(settings_.value(activeRolesKey).toStringList());
-        if (!list.isEmpty()) {
-            return list;
-        }
+        return normalizedRoles(settings_.value(activeRolesKey).toStringList());
     }
     const auto single = activeRole(fallback).trimmed();
     return single.isEmpty() ? QStringList{} : QStringList{single};
@@ -63,9 +60,7 @@ void SettingsStore::setActiveRoles(const QStringList& roles)
 {
     const auto list = normalizedRoles(roles);
     settings_.setValue(activeRolesKey, list);
-    if (!list.isEmpty()) {
-        settings_.setValue(activeRoleKey, list.constFirst());
-    }
+    settings_.setValue(activeRoleKey, list.isEmpty() ? QString{} : list.constFirst());
 }
 
 bool SettingsStore::multiPetEnabled() const
@@ -310,4 +305,166 @@ bool SettingsStore::showActivityMeter() const
 void SettingsStore::setShowActivityMeter(bool enabled)
 {
     settings_.setValue(QStringLiteral("pet/showActivityMeter"), enabled);
+}
+
+bool SettingsStore::chatRoleWaitCue() const
+{
+    return settings_.value(QStringLiteral("chat/roleWaitCue"), false).toBool();
+}
+
+void SettingsStore::setChatRoleWaitCue(bool enabled)
+{
+    settings_.setValue(QStringLiteral("chat/roleWaitCue"), enabled);
+}
+
+bool SettingsStore::chatSendSound() const
+{
+    return settings_.value(QStringLiteral("chat/sendSound"), false).toBool();
+}
+
+void SettingsStore::setChatSendSound(bool enabled)
+{
+    settings_.setValue(QStringLiteral("chat/sendSound"), enabled);
+}
+
+bool SettingsStore::multiPetFlockEnabled() const
+{
+    return settings_.value(QStringLiteral("pet/multiPetFlockEnabled"), true).toBool();
+}
+
+void SettingsStore::setMultiPetFlockEnabled(bool enabled)
+{
+    settings_.setValue(QStringLiteral("pet/multiPetFlockEnabled"), enabled);
+}
+
+bool SettingsStore::multiPetAiBanterEnabled() const
+{
+    return settings_.value(QStringLiteral("pet/multiPetAiBanterEnabled"), false).toBool();
+}
+
+void SettingsStore::setMultiPetAiBanterEnabled(bool enabled)
+{
+    settings_.setValue(QStringLiteral("pet/multiPetAiBanterEnabled"), enabled);
+}
+
+bool SettingsStore::normalizeVisualSize() const
+{
+    return settings_.value(QStringLiteral("pet/normalizeVisualSize"), true).toBool();
+}
+
+void SettingsStore::setNormalizeVisualSize(bool enabled)
+{
+    settings_.setValue(QStringLiteral("pet/normalizeVisualSize"), enabled);
+}
+
+int SettingsStore::targetVisualSizePx() const
+{
+    return qBound(100, settings_.value(QStringLiteral("pet/targetVisualSizePx"), 170).toInt(), 280);
+}
+
+void SettingsStore::setTargetVisualSizePx(int px)
+{
+    settings_.setValue(QStringLiteral("pet/targetVisualSizePx"), qBound(100, px, 280));
+}
+
+bool SettingsStore::formationEdgeReflow() const
+{
+    return settings_.value(QStringLiteral("pet/formationEdgeReflow"), false).toBool();
+}
+
+void SettingsStore::setFormationEdgeReflow(bool enabled)
+{
+    settings_.setValue(QStringLiteral("pet/formationEdgeReflow"), enabled);
+}
+
+PetPersonalityPreset SettingsStore::personality(const QString& role, PetPersonalityPreset fallback) const
+{
+    if (role.isEmpty()) {
+        return fallback;
+    }
+    const QString key = roleKey(role, QStringLiteral("personality"));
+    if (!settings_.contains(key)) {
+        return fallback;
+    }
+    return decodePersonality(settings_.value(key).toString()).value_or(fallback);
+}
+
+void SettingsStore::setPersonality(const QString& role, PetPersonalityPreset preset)
+{
+    if (!role.isEmpty()) {
+        settings_.setValue(roleKey(role, QStringLiteral("personality")), encodePersonality(preset));
+    }
+}
+
+bool SettingsStore::qwenIdleUnloadEnabled() const
+{
+    return settings_.value(QStringLiteral("speech/qwenIdleUnload"), false).toBool();
+}
+
+void SettingsStore::setQwenIdleUnloadEnabled(bool enabled)
+{
+    settings_.setValue(QStringLiteral("speech/qwenIdleUnload"), enabled);
+}
+
+int SettingsStore::qwenMaxWorkers() const
+{
+    return qBound(1, settings_.value(QStringLiteral("speech/qwenMaxWorkers"), 1).toInt(), 3);
+}
+
+void SettingsStore::setQwenMaxWorkers(int count)
+{
+    settings_.setValue(QStringLiteral("speech/qwenMaxWorkers"), qBound(1, count, 3));
+}
+
+BehaviorTuning SettingsStore::behaviorTuning() const
+{
+    BehaviorTuning t;
+    t.activityRecoveryRate = qBound(0.2, settings_.value(QStringLiteral("behavior/activityRecoveryRate"), t.activityRecoveryRate).toDouble(), 3.0);
+    t.activityConsumptionRate = qBound(0.2, settings_.value(QStringLiteral("behavior/activityConsumptionRate"), t.activityConsumptionRate).toDouble(), 3.0);
+    t.restThreshold = qBound(10.0, settings_.value(QStringLiteral("behavior/restThreshold"), t.restThreshold).toDouble(), 50.0);
+
+    t.moveSpeedScale = qBound(0.4, settings_.value(QStringLiteral("behavior/moveSpeedScale"), t.moveSpeedScale).toDouble(), 2.0);
+    t.moveFrequencyScale = qBound(0.3, settings_.value(QStringLiteral("behavior/moveFrequencyScale"), t.moveFrequencyScale).toDouble(), 2.5);
+    t.exploreRangeScale = qBound(0.4, settings_.value(QStringLiteral("behavior/exploreRangeScale"), t.exploreRangeScale).toDouble(), 2.0);
+    t.allowCursorFollow = settings_.value(QStringLiteral("behavior/allowCursorFollow"), t.allowCursorFollow).toBool();
+    t.allowCursorFlee = settings_.value(QStringLiteral("behavior/allowCursorFlee"), t.allowCursorFlee).toBool();
+
+    t.proactiveSpeechEnabled = settings_.value(QStringLiteral("behavior/proactiveSpeechEnabled"), t.proactiveSpeechEnabled).toBool();
+    t.dailySpeechMinMin = qBound(1, settings_.value(QStringLiteral("behavior/dailySpeechMinMin"), t.dailySpeechMinMin).toInt(), 60);
+    t.dailySpeechMaxMin = qBound(t.dailySpeechMinMin, settings_.value(QStringLiteral("behavior/dailySpeechMaxMin"), t.dailySpeechMaxMin).toInt(), 120);
+    t.playSpeechMinMin = qBound(1, settings_.value(QStringLiteral("behavior/playSpeechMinMin"), t.playSpeechMinMin).toInt(), 30);
+    t.playSpeechMaxMin = qBound(t.playSpeechMinMin, settings_.value(QStringLiteral("behavior/playSpeechMaxMin"), t.playSpeechMaxMin).toInt(), 60);
+    t.speechMinActivity = qBound(0.0, settings_.value(QStringLiteral("behavior/speechMinActivity"), t.speechMinActivity).toDouble(), 80.0);
+
+    t.flockLeaderIntervalSec = qBound(8, settings_.value(QStringLiteral("behavior/flockLeaderIntervalSec"), t.flockLeaderIntervalSec).toInt(), 120);
+    t.multiPetBanterCooldownMin = qBound(3, settings_.value(QStringLiteral("behavior/multiPetBanterCooldownMin"), t.multiPetBanterCooldownMin).toInt(), 60);
+    return t;
+}
+
+void SettingsStore::setBehaviorTuning(const BehaviorTuning& t)
+{
+    const int dailyMin = qBound(1, t.dailySpeechMinMin, 60);
+    const int dailyMax = qBound(dailyMin, t.dailySpeechMaxMin, 120);
+    const int playMin = qBound(1, t.playSpeechMinMin, 30);
+    const int playMax = qBound(playMin, t.playSpeechMaxMin, 60);
+
+    settings_.setValue(QStringLiteral("behavior/activityRecoveryRate"), qBound(0.2, t.activityRecoveryRate, 3.0));
+    settings_.setValue(QStringLiteral("behavior/activityConsumptionRate"), qBound(0.2, t.activityConsumptionRate, 3.0));
+    settings_.setValue(QStringLiteral("behavior/restThreshold"), qBound(10.0, t.restThreshold, 50.0));
+
+    settings_.setValue(QStringLiteral("behavior/moveSpeedScale"), qBound(0.4, t.moveSpeedScale, 2.0));
+    settings_.setValue(QStringLiteral("behavior/moveFrequencyScale"), qBound(0.3, t.moveFrequencyScale, 2.5));
+    settings_.setValue(QStringLiteral("behavior/exploreRangeScale"), qBound(0.4, t.exploreRangeScale, 2.0));
+    settings_.setValue(QStringLiteral("behavior/allowCursorFollow"), t.allowCursorFollow);
+    settings_.setValue(QStringLiteral("behavior/allowCursorFlee"), t.allowCursorFlee);
+
+    settings_.setValue(QStringLiteral("behavior/proactiveSpeechEnabled"), t.proactiveSpeechEnabled);
+    settings_.setValue(QStringLiteral("behavior/dailySpeechMinMin"), dailyMin);
+    settings_.setValue(QStringLiteral("behavior/dailySpeechMaxMin"), dailyMax);
+    settings_.setValue(QStringLiteral("behavior/playSpeechMinMin"), playMin);
+    settings_.setValue(QStringLiteral("behavior/playSpeechMaxMin"), playMax);
+    settings_.setValue(QStringLiteral("behavior/speechMinActivity"), qBound(0.0, t.speechMinActivity, 80.0));
+
+    settings_.setValue(QStringLiteral("behavior/flockLeaderIntervalSec"), qBound(8, t.flockLeaderIntervalSec, 120));
+    settings_.setValue(QStringLiteral("behavior/multiPetBanterCooldownMin"), qBound(3, t.multiPetBanterCooldownMin, 60));
 }

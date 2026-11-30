@@ -1,9 +1,13 @@
+#include "app_diagnostics.h"
 #include "chat_credentials.h"
 #include "settings_store.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSaveFile>
 
 #import <Foundation/Foundation.h>
@@ -17,6 +21,23 @@
 namespace {
 constexpr auto filePermissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
 constexpr int maxKeyBytes = 16384;
+
+QMutex& keyCacheMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
+QHash<QString, QString>& keyCache()
+{
+    static QHash<QString, QString> cache;
+    return cache;
+}
+
+QString cacheSlot(const QString& endpoint, bool local)
+{
+    return (local ? QStringLiteral("L:") : QStringLiteral("K:")) + endpoint;
+}
 
 bool storageError(QString& error)
 {
@@ -81,11 +102,22 @@ bool readLegacyKey(const QString& endpoint, QString& key)
 bool readChatKey(const QString& endpoint, bool local, QString& key, QString& error)
 {
     key.clear();
+    const QString slot = cacheSlot(endpoint, local);
+    {
+        QMutexLocker lock(&keyCacheMutex());
+        const auto it = keyCache().constFind(slot);
+        if (it != keyCache().constEnd()) {
+            key = it.value();
+            return true;
+        }
+    }
     if (!local) {
         if (!readLegacyKey(endpoint, key)) {
             error = QStringLiteral("旧版钥匙串中的 API Key 无法静默读取。请在「AI 接口」重新填入并保存一次。");
             return false;
         }
+        QMutexLocker lock(&keyCacheMutex());
+        keyCache().insert(slot, key);
         return true;
     }
     QString path;
@@ -112,6 +144,10 @@ bool readChatKey(const QString& endpoint, bool local, QString& key, QString& err
         return storageError(error);
     }
     key = QString::fromUtf8(bytes);
+    {
+        QMutexLocker lock(&keyCacheMutex());
+        keyCache().insert(slot, key);
+    }
     return true;
 }
 
@@ -122,8 +158,16 @@ bool saveChatKey(const QString& endpoint, const QString& key, QString& error)
         return false;
     }
     const auto filename = QFile::encodeName(path);
+    const QString endpointHash = QString::fromLatin1(QCryptographicHash::hash(endpoint.toUtf8(), QCryptographicHash::Sha256).toHex().left(12));
     if (key.isEmpty()) {
-        return path.isEmpty() || unlink(filename.constData()) == 0 || errno == ENOENT || storageError(error);
+        const bool ok = path.isEmpty() || unlink(filename.constData()) == 0 || errno == ENOENT || storageError(error);
+        if (ok) {
+            QMutexLocker lock(&keyCacheMutex());
+            keyCache().remove(cacheSlot(endpoint, true));
+            keyCache().remove(cacheSlot(endpoint, false));
+        }
+        AppDiagnostics::auditSecurity(QStringLiteral("credentials.remove_key"), endpointHash, ok, error);
+        return ok;
     }
     struct stat info{};
     const int result = lstat(filename.constData(), &info);
@@ -136,6 +180,13 @@ bool saveChatKey(const QString& endpoint, const QString& key, QString& error)
         return false;
     }
     QSaveFile file(path);
-    return (file.open(QIODevice::WriteOnly) && file.setPermissions(filePermissions)
+    const bool ok = (file.open(QIODevice::WriteOnly) && file.setPermissions(filePermissions)
         && file.write(bytes) == bytes.size() && file.commit()) || storageError(error);
+    if (ok) {
+        QMutexLocker lock(&keyCacheMutex());
+        keyCache().insert(cacheSlot(endpoint, true), key);
+        keyCache().remove(cacheSlot(endpoint, false));
+    }
+    AppDiagnostics::auditSecurity(QStringLiteral("credentials.save_key"), endpointHash, ok, error);
+    return ok;
 }

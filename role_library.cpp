@@ -164,6 +164,23 @@ bool RoleLibrary::open(const QString& databasePath, QString& error)
     return true;
 }
 
+bool RoleLibrary::openReadOnly(const QString& databasePath, QString& error)
+{
+    if (databasePath.isEmpty() || databasePath == QStringLiteral(":memory:")) {
+        error = QStringLiteral("角色库路径无效。");
+        return false;
+    }
+    database_ = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("ro-") + newId());
+    database_.setDatabaseName(databasePath);
+    database_.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=3000"));
+    if (!database_.open()) {
+        error = database_.lastError().text();
+        return false;
+    }
+    ready_ = true;
+    return true;
+}
+
 bool RoleLibrary::migrateSchema(QString& error)
 {
     QSqlQuery query(database_);

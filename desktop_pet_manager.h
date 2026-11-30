@@ -3,6 +3,9 @@
 #include "companion_events.h"
 #include "companion_menu.h"
 #include "activity_meter.h"
+#include "pet_asset.h"
+#include "pet_flock.h"
+#include "pet_keybindings.h"
 #include "pet_tether.h"
 #include "pet_treats.h"
 #include "pet_window.h"
@@ -19,10 +22,12 @@
 #endif
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QMenu>
 #include <QObject>
+#include <QPointer>
 #include <QQueue>
 #include <QRect>
 #include <QString>
@@ -39,9 +44,23 @@ class PetQuickControls;
 class PetStatusBanner;
 class QAction;
 class QScreen;
+class PreferencesDialog;
 class SettingsStore;
 class VoiceTraining;
 struct ForegroundContext;
+struct HotkeyPreferencesBridge;
+
+enum class FormationMode {
+    None = 0,
+    Line,
+    Diamond,
+    Square,
+    EdgeBottom,
+    EdgeTop,
+    EdgeLeft,
+    EdgeRight,
+    EdgePerimeter,
+};
 
 class DesktopPetManager;
 
@@ -82,16 +101,38 @@ public:
     void setAlwaysOnTop(bool enabled);
     bool roaming() const;
     void setRoaming(bool enabled);
+    bool lockedInPlace() const { return lockedInPlace_; }
+    void setLockedInPlace(bool locked, bool speakFeedback = true);
+    bool formationHold() const { return formationHold_; }
+    void setFormationHold(bool hold);
+    void cancelFormationMotion();
+    bool handleAction(PetActionId action);
     void setActivityMeterEnabled(bool enabled);
+    void syncChatFeedbackPreferences();
+    PetPersonalityPreset personality() const { return personality_; }
+    void setPersonality(PetPersonalityPreset preset, bool persist = true);
+    PetSlotRecord buildSlotRecord() const;
+    QList<QRectF> activeExclusionRects() const { return chatOverlay_.activeExclusionRects(); }
+    bool isBusyOrSpeaking() const { return chatOverlay_.isBusyOrSpeaking() || chat_.busy() || voice_.busy(); }
+    bool isResting() const { return movement_.state() == MotionState::Rest; }
+    bool isDirectedMoving() const { return movement_.hasDestination(); }
+    void moveToFlockTarget(const QPointF& topLeft);
+    void moveToFormationTarget(const QPointF& topLeft, double speedScale = 2.15, bool allowOffscreen = true);
+    void moveToTetherTarget(const QPointF& topLeft, double speedScale = 1.35);
+    void reactToPassBy(PetPersonalityPreset otherPersonality);
+    void saySocialMicroLine(const QString& text);
+    void dismissBackgroundSpeech();
+    bool startAiBanter(const QString& promptHint, std::function<void(const QString&)> onFinished = {});
     CompanionMode companionMode() const { return companionMode_; }
     EffectiveRhythm effectiveRhythm() const { return effectiveRhythm_; }
     void setCompanionMode(CompanionMode mode, bool persist = true);
+    void applyBehaviorTuning(const BehaviorTuning& tuning);
     void syncCompanionRhythm();
     void syncCompanionRhythm(const ForegroundContext& fg, const QDateTime& now);
     std::optional<PetTreat> loadedKibble() const { return loadedKibble_; }
 
     void useTreat(PetTreat treat);
-    bool playRoleAction(ActionSlot slot, bool explainMissing);
+    bool playRoleAction(ActionSlot slot, bool explainMissing, std::function<void()> onMissing = {});
     bool playEventAction(const QJsonObject& binding);
     bool sayEventLine(const QJsonObject& binding, bool atFocusStart = false);
     bool runBinding(const QJsonObject& binding, bool atFocusStart = false);
@@ -115,6 +156,7 @@ private:
     void selectKibble(const QString& kibble, bool persist);
     void scheduleNextProactive(const QDateTime& now);
     bool triggerProactiveSpeech(const QDateTime& now);
+    void playRandomSpeechFromShareAsync(const RoleShare& share);
     QString activeOverrideTag() const;
     void updateMenuState();
     QString resolveRoleName() const;
@@ -134,9 +176,16 @@ private:
     CompanionEvents companionEvents_;
     CompanionMode companionMode_ = CompanionMode::Auto;
     EffectiveRhythm effectiveRhythm_ = EffectiveRhythm::Daily;
+    PetPersonalityPreset personality_ = PetPersonalityPreset::Casual;
     QDateTime nextProactiveAt_;
     std::optional<PetTreat> loadedKibble_;
     QJsonObject roleBehavior_;
+    QJsonObject roleCard_;
+    RoleShare cachedShareMeta_;
+    QHash<int, PreparedPetAsset> cachedActions_;
+    quint64 actionLoadGen_ = 0;
+    quint64 speechLoadGen_ = 0;
+    std::function<void(const QString&)> pendingBanterCallback_;
 
     ChatSession chat_;
     SpeechPlayback voice_;
@@ -166,10 +215,23 @@ private:
     QAction* resetZoomAction_ = nullptr;
     QAction* currentDisplayAction_ = nullptr;
     QAction* primaryDisplayAction_ = nullptr;
+    QAction* lockInPlaceAction_ = nullptr;
+    QAction* followLineAction_ = nullptr;
+    QAction* followDiamondAction_ = nullptr;
+    QAction* followSquareAction_ = nullptr;
+    QAction* followEdgeBottomAction_ = nullptr;
+    QAction* followEdgeTopAction_ = nullptr;
+    QAction* followEdgeLeftAction_ = nullptr;
+    QAction* followEdgeRightAction_ = nullptr;
+    QAction* followEdgePerimeterAction_ = nullptr;
+    QAction* followEdgeReflowAction_ = nullptr;
+    QAction* followOffAction_ = nullptr;
     QPoint lastSavedPos_{-99999, -99999};
     int lastSavedScale_ = -1;
     double lastSavedActivity_ = -100.0;
     bool roaming_ = true;
+    bool lockedInPlace_ = false;
+    bool formationHold_ = false;
     bool followAllSpaces_ = true;
     bool alwaysOnTop_ = true;
     bool editingActions_ = false;
@@ -202,6 +264,15 @@ public:
 
     bool anyClickThrough() const;
     void setAllClickThrough(bool enabled);
+    bool allRoaming() const;
+    void setAllRoaming(bool enabled);
+    bool allLockedInPlace() const;
+    void setAllLockedInPlace(bool locked);
+    void setAllScalePercent(int scalePercent);
+    bool primaryScreenOnly() const;
+    bool normalizeVisualSize() const;
+    int targetVisualSizePx() const;
+    void setVisualSizeNormalization(bool enabled, int targetVisualPx);
     bool allFollowSpaces() const;
     void setAllFollowSpaces(bool enabled);
     SpaceTransitMode spaceTransitMode() const;
@@ -210,6 +281,31 @@ public:
     void setAllAlwaysOnTop(bool enabled);
     bool showActivityMeter() const;
     void setShowActivityMeter(bool enabled);
+    bool chatRoleWaitCue() const;
+    void setChatRoleWaitCue(bool enabled);
+    bool chatSendSound() const;
+    void setChatSendSound(bool enabled);
+    bool multiPetFlockEnabled() const;
+    void setMultiPetFlockEnabled(bool enabled);
+    bool multiPetAiBanterEnabled() const;
+    void setMultiPetAiBanterEnabled(bool enabled);
+    bool qwenIdleUnloadEnabled() const;
+    void setQwenIdleUnloadEnabled(bool enabled);
+    int qwenMaxWorkers() const;
+    void setQwenMaxWorkers(int count);
+    void syncQwenVoicePoolConfig();
+    void onUserChatStarted(const QString& activeRoleId);
+    BehaviorTuning behaviorTuning() const;
+    void setBehaviorTuning(const BehaviorTuning& tuning);
+    void openBehaviorTuningDialog(QWidget* parent = nullptr);
+    void openPreferencesDialog(QWidget* parent = nullptr, int initialPage = 0);
+    void openReleasesPage() const;
+    void setHotkeyPreferencesBridge(const HotkeyPreferencesBridge& bridge);
+    void requestQuit();
+    void prepareForQuit();
+    PetBlackboard& blackboard() { return blackboard_; }
+    void publishSocialAd(AdKind kind, const QString& sourceRoleId, const QPointF& center,
+                         double radius, int maxSlots, qint64 ttlMs, const QString& payload = {});
     FocusMotionPolicy focusMotionPolicy() const;
     void setFocusMotionPolicy(FocusMotionPolicy policy);
     ForegroundContext currentForegroundContext() const;
@@ -233,10 +329,25 @@ public:
     void enqueueImport(const QString& path, bool preview);
     void backupLibrary(QWidget* parent = nullptr);
 
+    FormationMode formationMode() const { return formationMode_; }
+    QString formationLeaderId() const { return formationLeaderId_; }
+    bool formationEdgeReflow() const;
+    void setFormationEdgeReflow(bool enabled);
+    void setFormation(FormationMode mode, const QString& leaderRoleId);
+    void cycleFormation(const QString& leaderRoleId);
+    void onFormationMemberDragged(const QString& roleId, const QPoint& delta);
+    void onFormationMemberDragFinished(const QString& roleId);
+    void onFormationMemberTethered(const QString& roleId, const QPointF& targetTopLeft);
+    void onPetSpaceTransitFinished(const QString& roleId);
+    void setLastInteractedRole(const QString& roleId) { lastInteractedRoleId_ = roleId; }
+
     void setHotkeyMenuBuilder(std::function<void(QMenu&)> builder) { hotkeyMenuBuilder_ = std::move(builder); }
-    void setupGlobalMenu(QMenu& target);
+    void setupGlobalMenu(QMenu& target, bool isTrayMenu = false);
     void populateAppSettingsMenu(QMenu& settingsMenu, QWidget* dialogParent = nullptr);
     void recordInteraction();
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     PetInstance* findPet(const QString& roleId) const;
@@ -244,6 +355,12 @@ private:
     void drainImports();
     void importPath(const QString& path, bool preview);
     void checkReminders();
+    void tickFlockCoordinator();
+    void updateFormationPositions(bool immediate);
+    void restoreFormationAfterScreenSwitch();
+    void tickFormationFollow();
+    double sampleFormationSpeedScale(const PetInstance& pet) const;
+    void maybeTriggerAiBanter(qint64 nowMs);
     void watchScreen(QScreen* screen);
 
     RoleLibrary& library_;
@@ -254,15 +371,46 @@ private:
     QString builtInPath_;
 
     std::vector<std::unique_ptr<PetInstance>> pets_;
+    PetBlackboard blackboard_;
 #ifdef Q_OS_MACOS
     MacWindowLayerCoordinator windowLayers_;
 #endif
     std::function<void(QMenu&)> hotkeyMenuBuilder_;
+    std::unique_ptr<HotkeyPreferencesBridge> hotkeyBridge_;
+    QPointer<PreferencesDialog> preferencesDialog_;
     QQueue<QPair<QString, bool>> pendingImports_;
     QString workingImport_;
+    struct FormationFollowState {
+        qint64 dispatchAtMs = 0;
+        qint64 nextRetargetAtMs = 0;
+        int retargetIntervalMs = 280;
+        double speedScale = 2.0;
+        QPointF lastTargetTopLeft;
+        bool hasDispatched = false;
+        bool active = false;
+    };
+
     QTimer reminderTimer_;
+    QTimer flockTimer_;
+    QTimer formationFollowTimer_;
+    QTimer formationRestoreTimer_;
+    FormationMode formationMode_ = FormationMode::None;
+    int pendingSpaceTransitCount_ = 0;
+    bool pendingFormationRestoreAfterTransit_ = false;
+    QString formationLeaderId_;
+    QString lastInteractedRoleId_;
+    QString formationDraggedRoleId_;
+    QPointF formationAnchor_;
+    QHash<QString, QPointF> formationOffsets_;
+    QHash<QString, FormationFollowState> formationFollowStates_;
+    qint64 lastMicroBubbleMs_ = 0;
+    qint64 lastAiBanterMs_ = 0;
+    qint64 lastLeaderAttemptMs_ = 0;
+    bool aiBanterInProgress_ = false;
     int reminderCursor_ = 0;
     bool drainingImports_ = false;
     bool libraryDialogOpen_ = false;
     bool hidden_ = false;
+    bool quitting_ = false;
+    bool tornDown_ = false;
 };

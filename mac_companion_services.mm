@@ -70,7 +70,7 @@ void activateAppForPopup(QWidget& owner)
     owner.activateWindow();
 }
 
-void preparePopupWindow(QWidget& popup)
+void preparePopupWindow(QWidget& popup, bool makeKey)
 {
     if (QGuiApplication::platformName() != QLatin1String("cocoa")
         || !popup.testAttribute(Qt::WA_WState_Created)) {
@@ -89,9 +89,11 @@ void preparePopupWindow(QWidget& popup)
     if ([win level] < NSPopUpMenuWindowLevel) {
         [win setLevel:NSPopUpMenuWindowLevel];
     }
-    [win makeKeyAndOrderFront:nil];
-    popup.activateWindow();
-    popup.raise();
+    if (makeKey) {
+        [win makeKeyAndOrderFront:nil];
+        popup.activateWindow();
+        popup.raise();
+    }
 }
 
 ForegroundContext queryForegroundContext()

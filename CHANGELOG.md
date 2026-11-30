@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to AuraPet are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **Unified Diagnostics, Resilience & Observability (`app_diagnostics.h/.cpp`)**:
+  - Added enumerable error codes (`AuraErrorCode`) and human-friendly Chinese error translation (`classifyHttpError`) so raw English network errors/stack traces never surface to users.
+  - Added `CircuitBreaker` (auto-open on consecutive upstream failures with half-open probe recovery) and exponential-backoff + jitter retries (`retryBackoffDelayMs`) for interactive `ChatSession` requests without duplicating streamed text or DB writes.
+  - Added structured JSONL logging (`logs/aurapet.jsonl`, 2 MB auto-rotation, `0600` owner-only permissions), automatic secret redaction (`redactSecrets`), `X-Request-Id` trace propagation across C++ Chat/TTS and Python `voice/server.py`, security audit events (`credentials.save_key`, `credentials.remove_key`, `chat.clear_history`), and Golden Signals metrics (traffic, error rate, P50/P95 latency).
+- **CI/CD & Engineering Docs**:
+  - Added `.github/workflows/ci.yml` (secret scan + macOS build + regression suites).
+  - Added Architecture Decision Records (`docs/ADR.md`) and Tech Debt & Backup/Recovery Drill Ledger (`docs/TECH_DEBT.md`).
+- **Regression Coverage (`--engineering-smoke`)**:
+  - Added automated tests for error classification, secret redaction, circuit breaker state machine, golden signals percentile math, and idempotent ChatSession transient-503 auto-retry.
+
+### Changed
+- **Full Frontend/Backend Async Decoupling**:
+  - Moved `PetInstance` action GIF SQLite BLOB loading/decoding and random speech recording reads/hashing off the Qt GUI main thread with in-memory action caching.
+  - Added thread-safe in-memory API key caching in `chat_credentials.mm` and offloaded `ChatSession` SQLite reads/JSON serialization/history writes to background threads via `RoleLibrary::openReadOnly`.
+  - Offloaded `SpeechPlayback` GPT-SoVITS WAV resampling to `QtConcurrent::run` and moved macOS `AVAudioPlayer` / `AVAudioEngine` initialization & playback onto dedicated serial GCD queues so GIF animation never stutters.
+- **Quick Gather Formations, Visual Size Normalization & Dock Menu**:
+  - Added boundary formations, soft-ball edge reflow toggle, organic drag-follow choreography, Space-switch formation restoration, multi-frame visual size normalization with fixed foot anchor, Preferences「统一开关」tab, and macOS Dock icon right-click menu.

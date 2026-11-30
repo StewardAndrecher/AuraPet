@@ -2,6 +2,7 @@
 
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantAnimation>
 #include <QWidget>
 
@@ -13,6 +14,8 @@ public:
     ~SpeechBubble() override;
 
     void beginReply();
+    void setThinking(bool active, const QString& cueText = {});
+    bool isThinking() const { return thinking_; }
     void setMessage(const QString& text);
     void place(const QRect& workArea, const QRect& pet, const QRect& occupied);
     void placeWithTransitOffset(const QRect& workArea, const QRect& landingPetRect, const QPoint& liveOffset);
@@ -32,11 +35,15 @@ private:
     const Preview* displayed_ = nullptr;
     QString message_;
     QStringList paragraphs_;
+    QString thinkingCue_;
     QVariantAnimation scrollAnimation_;
+    QTimer thinkingTimer_;
     qreal scrollOffset_ = 0;
     qreal scrollTarget_ = 0;
+    double thinkingPhase_ = 0;
     QPoint tailAnchor_;
     int preferredWidth_ = 0;
     int preferredHeight_ = 0;
     Side side_ = Side::Above;
+    bool thinking_ = false;
 };

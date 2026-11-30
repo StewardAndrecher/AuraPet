@@ -34,6 +34,8 @@ endif()
 
 qt_add_executable(gif_pet
     main.cpp
+    app_diagnostics.cpp
+    app_diagnostics.h
     desktop_application.cpp
     desktop_application.h
     desktop_pet_manager.cpp
@@ -56,6 +58,14 @@ qt_add_executable(gif_pet
     random_movement.h
     pet_motion_rules.cpp
     pet_motion_rules.h
+    behavior_tuning_dialog.cpp
+    behavior_tuning_dialog.h
+    preferences_dialog.cpp
+    preferences_dialog.h
+    pet_flock.cpp
+    pet_flock.h
+    pet_keybindings.cpp
+    pet_keybindings.h
     activity_meter.cpp
     activity_meter.h
     focus_session.cpp
@@ -107,6 +117,8 @@ qt_add_executable(gif_pet
     speech_bubble.cpp
     speech_playback.h
     speech_playback.cpp
+    voice_backends.h
+    voice_backends.cpp
     speech_text.h
     speech_text.cpp
     voice_service_dialog.h
@@ -162,8 +174,11 @@ if(APPLE)
         chat_credentials.mm
         "${AURAPET_ICON}"
         voice/train_role.py
+        voice/train_gptsovits.py
+        voice/setup_gptsovits.py
+        voice/transcribe_role.py
     )
-    set_source_files_properties(voice/train_role.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/voice)
+    set_source_files_properties(voice/train_role.py voice/train_gptsovits.py voice/setup_gptsovits.py voice/transcribe_role.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/voice)
     set_source_files_properties("${AURAPET_ICON}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     set_target_properties(gif_pet PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED TRUE)
     set_source_files_properties(mac_window_layer.mm background_removal.mm gif_background.mm frame_sequence.mm chat_credentials.mm speech_audio.mm
@@ -205,12 +220,14 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     qt_add_executable(aurapet_regressions
-        tests/regressions.cpp desktop_application.cpp desktop_application.h
+        tests/regressions.cpp app_diagnostics.cpp app_diagnostics.h desktop_application.cpp desktop_application.h
         pet_asset.cpp role_library.cpp role_memory.cpp role_share.cpp role_actions.cpp
         role_package.cpp companion_events.cpp random_speech.cpp space_transit.cpp space_transit.h
         pet_motion_rules.cpp pet_motion_rules.h
+        pet_flock.cpp pet_flock.h pet_keybindings.cpp pet_keybindings.h
         chat_session.cpp chat_stream.cpp chat_summary.cpp
-        settings_store.cpp speech_bubble.cpp speech_playback.cpp speech_playback.h speech_text.cpp
+        settings_store.cpp speech_bubble.cpp speech_playback.cpp speech_playback.h voice_backends.cpp voice_backends.h speech_text.cpp
+        voice_service_dialog.cpp voice_service_dialog.h
         pet_window.cpp role_library_dialog.cpp role_package_dialog.cpp role_card_editor.cpp
         voice_training.cpp random_speech_dialog.cpp action_editor.cpp
     )

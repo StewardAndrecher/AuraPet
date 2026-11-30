@@ -28,11 +28,12 @@ DEPS = (
 )
 SKIP_LEVELS = ("[processor] Failed to process", "[processor] Warning", "[dataset] Failed to load",
                "[dataset] Error", "[dataset] Invalid", "[dataset] Skipped")
-AUDIO_KEY = re.compile(r"voice/corpus/(zh|ja)/([0-9]{3})\.wav")
-LANGUAGES = {"zh": "chinese", "ja": "japanese"}
+AUDIO_KEY = re.compile(r"voice/corpus/(zh|ja|en)/([0-9]{3})\.wav")
+LANGUAGES = {"zh": "chinese", "ja": "japanese", "en": "english"}
 PREVIEW_TEXT = {
     "zh": "博士，请先核对记录，再决定是否调整计划。",
     "ja": "ドクター、記録を確認してから、次の計画を決めましょう。",
+    "en": "Doctor, please review the records before adjusting the next plan.",
 }
 _child = None
 
@@ -107,8 +108,10 @@ def prepare(database, role, dest):
             target.write_bytes(raw)
             jobs.setdefault(code, []).append({"audio": str(target), "text": text.strip(), "duration": seconds,
                                                "lang_code": LANGUAGES[code]})
+        if missing and not jobs:
+            raise ValueError(f"还有 {len(missing)} 条录音缺少对应台词，当前没有可训练的有效语料。")
         if missing:
-            raise ValueError(f"还有 {len(missing)} 条录音缺少对应台词。请先补齐。")
+            print(f"提示：已自动跳过 {len(missing)} 条无台词录音，仅使用已有台词的录音进行训练。", flush=True)
         for code, rows in jobs.items():
             preferred = connection.execute(
                 "SELECT bytes FROM role_share_files WHERE role_id=? AND path=?", (role, f"voice/ref-{code}.wav")

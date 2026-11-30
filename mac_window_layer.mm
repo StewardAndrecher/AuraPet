@@ -3,10 +3,14 @@
 
 #include <QApplication>
 #include <QChildEvent>
+#include <QDialog>
 #include <QEvent>
 #include <QGuiApplication>
 #include <QHash>
+#include <QMetaObject>
+#include <QPointer>
 #include <QSet>
+#include <QtConcurrentRun>
 #include <QWidget>
 #include <QWindow>
 
@@ -329,6 +333,17 @@ QList<QWidget*> childOverlayWindows(QWidget& petWidget)
     }
     return overlays;
 }
+
+QList<QDialog*> visibleOwnDialogs()
+{
+    QList<QDialog*> dialogs;
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        if (auto* dlg = qobject_cast<QDialog*>(w); dlg && dlg->isVisible()) {
+            dialogs.append(dlg);
+        }
+    }
+    return dialogs;
+}
 }
 
 bool macWindowJoinsAllSpaces(const QWidget& widget)
@@ -382,6 +397,9 @@ MacWindowLayerCoordinator::MacWindowLayerCoordinator(QObject* parent)
     if (!isCocoaPlatform()) {
         return;
     }
+    if (qApp) {
+        qApp->installEventFilter(this);
+    }
 
     const SpacesPlistLayout initialPlist = readSpacesPlistLayout();
     if (initialPlist.valid) {
@@ -421,6 +439,9 @@ MacWindowLayerCoordinator::MacWindowLayerCoordinator(QObject* parent)
 
 MacWindowLayerCoordinator::~MacWindowLayerCoordinator()
 {
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
     if (!appActivateObserver_ && !spaceChangeObserver_) {
         return;
     }
@@ -827,14 +848,28 @@ void MacWindowLayerCoordinator::refreshOrderedSpaceKeys()
     if (!isCocoaPlatform()) {
         return;
     }
-    const SpacesPlistLayout plist = readSpacesPlistLayout();
-    if (!plist.valid) {
+    if (QApplication::activePopupWidget()) {
+        spaceOrderRefreshTimer_.start(900);
         return;
     }
-    lastOrderedSpaceKeys_ = plist.orderedKeys;
-    if (!lastSpaceKey_.isEmpty() && plist.keyToIndex.contains(lastSpaceKey_)) {
-        lastSpaceIndex_ = plist.keyToIndex.value(lastSpaceKey_);
-    }
+    QPointer<MacWindowLayerCoordinator> guarded(this);
+    (void)QtConcurrent::run([guarded] {
+        const SpacesPlistLayout plist = readSpacesPlistLayout();
+        if (!plist.valid || !guarded) {
+            return;
+        }
+        const QStringList keys = plist.orderedKeys;
+        const QHash<QString, int> keyMap = plist.keyToIndex;
+        QMetaObject::invokeMethod(guarded.data(), [guarded, keys, keyMap] {
+            if (!guarded) {
+                return;
+            }
+            guarded->lastOrderedSpaceKeys_ = keys;
+            if (!guarded->lastSpaceKey_.isEmpty() && keyMap.contains(guarded->lastSpaceKey_)) {
+                guarded->lastSpaceIndex_ = keyMap.value(guarded->lastSpaceKey_);
+            }
+        }, Qt::QueuedConnection);
+    });
 }
 
 void MacWindowLayerCoordinator::reconcileSpaceMapping(quint64 generation)
@@ -1016,12 +1051,23 @@ void MacWindowLayerCoordinator::syncNow()
 
 bool MacWindowLayerCoordinator::eventFilter(QObject* watched, QEvent* event)
 {
-    switch (event->type()) {
+    const auto type = event->type();
+    if (auto* dlg = qobject_cast<QDialog*>(watched)) {
+        if (type == QEvent::Show || type == QEvent::Hide || type == QEvent::Close || type == QEvent::WindowActivate) {
+            Q_UNUSED(dlg);
+            QTimer::singleShot(0, this, [this] { syncAll(false); });
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+    switch (type) {
     case QEvent::ChildAdded: {
         auto* ce = static_cast<QChildEvent*>(event);
         if (auto* childWidget = qobject_cast<QWidget*>(ce->child()); childWidget && childWidget->isWindow()) {
-            childWidget->removeEventFilter(this);
-            childWidget->installEventFilter(this);
+            if (dynamic_cast<PetWindow*>(watched)) {
+                childWidget->removeEventFilter(this);
+                childWidget->installEventFilter(this);
+            }
         }
         break;
     }
@@ -1040,9 +1086,11 @@ bool MacWindowLayerCoordinator::eventFilter(QObject* watched, QEvent* event)
                         break;
                     }
                 }
+                if (!QApplication::activePopupWidget()) {
+                    QTimer::singleShot(0, this, [this] { syncAll(false); });
+                }
             }
         }
-        QTimer::singleShot(0, this, [this] { syncAll(false); });
         break;
     case QEvent::MouseButtonPress:
         if (auto* pet = dynamic_cast<PetWindow*>(watched)) {
@@ -1091,6 +1139,24 @@ void MacWindowLayerCoordinator::syncAll(bool ignoreSelfFrontmost)
         return;
     }
 
+    const QList<QDialog*> ownDialogs = visibleOwnDialogs();
+    const bool yieldToOwnDialogs = !ownDialogs.isEmpty();
+    auto* activeDialog = qobject_cast<QDialog*>(QApplication::activeWindow());
+    NSInteger dialogAnchorWin = 0;
+    if (yieldToOwnDialogs) {
+        if (activeDialog) {
+            if (NSWindow* dlgWin = nativeWindowFor(*activeDialog); dlgWin && [dlgWin windowNumber] > 0) {
+                dialogAnchorWin = [dlgWin windowNumber];
+            }
+        } else {
+            for (QDialog* dlg : ownDialogs) {
+                if (NSWindow* dlgWin = nativeWindowFor(*dlg); dlgWin && [dlgWin windowNumber] > 0) {
+                    dialogAnchorWin = [dlgWin windowNumber];
+                }
+            }
+        }
+    }
+
     QList<ManagedPetLayer> secondLayerPets;
     for (const auto& entry : std::as_const(entries_)) {
         if (!entry.pet) {
@@ -1104,7 +1170,9 @@ void MacWindowLayerCoordinator::syncAll(bool ignoreSelfFrontmost)
         if (!petWin) {
             continue;
         }
-        if (entry.alwaysOnTop || entry.stickyFullScreenFallback) {
+        const bool petEngaged = entry.activelyInteracting || entry.pet->isDragging();
+        const bool floatNow = !yieldToOwnDialogs && (entry.alwaysOnTop || entry.stickyFullScreenFallback);
+        if (floatNow) {
             setWindowNativeLevel(petWin, NSFloatingWindowLevel);
             for (auto* overlay : childOverlayWindows(*entry.pet)) {
                 if (overlay->isVisible()) {
@@ -1126,10 +1194,24 @@ void MacWindowLayerCoordinator::syncAll(bool ignoreSelfFrontmost)
                     setWindowNativeLevel(ovWin, NSNormalWindowLevel);
                 }
             }
-            if ([petWin isOnActiveSpace]) {
+            if (yieldToOwnDialogs && activeDialog && dialogAnchorWin > 0 && !petEngaged) {
+                [petWin orderWindow:NSWindowBelow relativeTo:dialogAnchorWin];
+                for (auto* overlay : childOverlayWindows(*entry.pet)) {
+                    if (!overlay->isVisible() || overlay->objectName() == QStringLiteral("petTetherVisual")) {
+                        continue;
+                    }
+                    if (NSWindow* ovWin = nativeWindowFor(*overlay); ovWin && ovWin != petWin) {
+                        [ovWin orderWindow:NSWindowBelow relativeTo:dialogAnchorWin];
+                    }
+                }
+            } else if (!yieldToOwnDialogs && [petWin isOnActiveSpace]) {
                 secondLayerPets.append(entry);
             }
         }
+    }
+
+    if (yieldToOwnDialogs) {
+        return;
     }
 
     if (secondLayerPets.isEmpty()) {

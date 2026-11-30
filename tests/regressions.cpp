@@ -1,3 +1,4 @@
+#include "app_diagnostics.h"
 #include "archive_sdk.h"
 #include "desktop_application.h"
 #include "overlay_interaction.h"
@@ -26,6 +27,7 @@
 #include "frame_sequence.h"
 #include "mac_window_layer.h"
 #include "pet_asset.h"
+#include "pet_flock.h"
 #include "pet_motion_rules.h"
 #include "pet_window.h"
 #include "role_actions.h"
@@ -1328,6 +1330,183 @@ void testCompanionRhythmAndFocusPolicy()
         store.native().sync();
     }
 }
+
+void testMultiPetFlockAi()
+{
+    FacingHysteresis hyst(18.0, 8.0, 0.45);
+    expect(hyst.update(-5.0, 0.1) == 1, QStringLiteral("Velocity inside deadzone must not flip facing"));
+    expect(hyst.update(-25.0, 0.1) == -1, QStringLiteral("Strong negative velocity should flip facing to left"));
+    expect(hyst.update(25.0, 0.1) == -1, QStringLiteral("Min hold time must block immediate reverse flip"));
+    expect(hyst.update(25.0, 0.5) == 1, QStringLiteral("Facing should flip right once hold time elapses"));
+
+    SocialUtilityInput livelyIn{PetPersonalityPreset::Lively, EffectiveRhythm::Daily, 85.0, 180.0, AdKind::UserTreat, false};
+    SocialUtilityInput calmIn{PetPersonalityPreset::Calm, EffectiveRhythm::Daily, 85.0, 180.0, AdKind::UserTreat, false};
+    SocialUtilityInput focusIn{PetPersonalityPreset::Lively, EffectiveRhythm::Focus, 85.0, 180.0, AdKind::UserTreat, false};
+    expect(scoreSocialUtility(livelyIn) > scoreSocialUtility(calmIn) + 0.25,
+           QStringLiteral("Lively personality should score higher than Calm on social treat ads"));
+    expect(qFuzzyIsNull(scoreSocialUtility(focusIn)),
+           QStringLiteral("Focus rhythm must hard-zero all social utility scores"));
+
+    const QRectF bounds(0, 0, 1300, 760);
+    const QSizeF petSize(140, 140);
+    const QRectF chatBox(400, 400, 320, 180);
+    expect(qFuzzyIsNull(DesktopSpatialPlanner::influenceWeight(bounds, QPointF(450, 430), petSize, {chatBox})),
+           QStringLiteral("Influence map must zero out areas intersecting active chat bubbles/inputs"));
+    expect(DesktopSpatialPlanner::influenceWeight(bounds, QPointF(40, 700), petSize, {}) >
+               DesktopSpatialPlanner::influenceWeight(bounds, QPointF(600, 320), petSize, {}),
+           QStringLiteral("Influence map must prefer desktop edges over center workspace"));
+
+    PetBlackboard bb;
+    bb.upsertSlot({QStringLiteral("a"), QPointF(300, 500), QPointF(300, 500), petSize, 140.0,
+                   PetPersonalityPreset::Calm, EffectiveRhythm::Daily, 80.0, false, true});
+    bb.upsertSlot({QStringLiteral("b"), QPointF(380, 500), QPointF(380, 500), petSize, 100.0,
+                   PetPersonalityPreset::Lively, EffectiveRhythm::Daily, 85.0, false, true});
+    QRandomGenerator rng(20261128U);
+    const QPointF sampled = DesktopSpatialPlanner::sampleInfluenceSlot(
+        bounds, petSize, bb.slotsMap(), {chatBox}, QStringLiteral("b"), 100.0, rng);
+    const QPointF sampledCenter = sampled + QPointF(70, 70);
+    expect(std::hypot(sampledCenter.x() - 300.0, sampledCenter.y() - 500.0) >= 115.0,
+           QStringLiteral("Poisson-Disk slot sampler violated minimum separation from peer"));
+    expect(!QRectF(sampled, petSize).intersects(chatBox),
+           QStringLiteral("Sampled slot overlapped chat exclusion rect"));
+
+    expect(bb.tryClaimLeader(QStringLiteral("b"), QPointF(900, 600), 1000, 5000),
+           QStringLiteral("Free leader token should be claimable"));
+    expect(!bb.tryClaimLeader(QStringLiteral("a"), QPointF(200, 600), 2000, 5000),
+           QStringLiteral("Active leader token must not be stolen before expiration"));
+    expect(bb.currentLeader(7000).isEmpty(),
+           QStringLiteral("Expired leader token should clear"));
+
+    const auto pass1 = bb.detectPassByPairs(10000, 28000);
+    const auto pass2 = bb.detectPassByPairs(15000, 28000);
+    expect(pass1.size() == 1 && pass2.isEmpty(),
+           QStringLiteral("Pass-by detector must fire once and respect per-pair cooldown"));
+}
+
+void testEngineeringResilienceAndObservability(const QString& root)
+{
+    // 1. Secret redaction
+    const QString rawLog = QStringLiteral("Authorization: Bearer sk-1234567890abcdef1234567890 api_key=mySecretToken99");
+    const QString safeLog = AppDiagnostics::redactSecrets(rawLog);
+    expect(!safeLog.contains(QStringLiteral("1234567890")) && !safeLog.contains(QStringLiteral("mySecretToken99")),
+           QStringLiteral("Secret redaction leaked sensitive token: %1").arg(safeLog));
+
+    // 2. Unified error classification & human-friendly Chinese messages
+    const auto e401 = AppDiagnostics::classifyHttpError(401, QNetworkReply::AuthenticationRequiredError);
+    const auto e429 = AppDiagnostics::classifyHttpError(429, QNetworkReply::UnknownNetworkError);
+    const auto e503 = AppDiagnostics::classifyHttpError(503, QNetworkReply::ServiceUnavailableError);
+    const auto eTimeout = AppDiagnostics::classifyHttpError(0, QNetworkReply::TimeoutError);
+    expect(e401.code == AuraErrorCode::Unauthorized && !e401.retryable && e401.userMessage.contains(QStringLiteral("API Key")),
+           QStringLiteral("401 classification failed"));
+    expect(e429.code == AuraErrorCode::RateLimited && e429.retryable,
+           QStringLiteral("429 must be retryable"));
+    expect(e503.code == AuraErrorCode::UpstreamUnavailable && e503.retryable,
+           QStringLiteral("503 must be retryable"));
+    expect(eTimeout.code == AuraErrorCode::Timeout && eTimeout.retryable && eTimeout.userMessage.contains(QStringLiteral("超时")),
+           QStringLiteral("Timeout classification failed"));
+
+    // 3. CircuitBreaker state machine: Closed -> Open -> Half-Open -> Closed
+    CircuitBreaker cb(3, 5000);
+    expect(cb.allowRequest(1000), QStringLiteral("Closed breaker must allow"));
+    cb.recordFailure(1000);
+    cb.recordFailure(1100);
+    expect(cb.allowRequest(1200), QStringLiteral("Breaker opened before threshold"));
+    cb.recordFailure(1200);
+    expect(!cb.allowRequest(2000) && cb.isOpen(2000), QStringLiteral("Breaker must open at threshold"));
+    expect(cb.allowRequest(6300), QStringLiteral("Breaker must allow single half-open probe after cooldown"));
+    expect(!cb.allowRequest(6350), QStringLiteral("Half-open breaker must block concurrent second probe"));
+    cb.recordSuccess();
+    expect(!cb.isOpen(6400) && cb.allowRequest(6400), QStringLiteral("Breaker must close after successful probe"));
+
+    // 4. Golden Signals metrics (traffic, error rate, P50/P95)
+    AppDiagnostics::resetMetricsForTesting();
+    for (int i = 1; i <= 20; ++i) {
+        AppDiagnostics::recordMetric(QStringLiteral("test-domain"), i * 10, i % 5 != 0);
+    }
+    const auto snap = AppDiagnostics::metricsSnapshot(QStringLiteral("test-domain"));
+    expect(snap.totalRequests == 20 && snap.failedRequests == 4
+               && qAbs(snap.errorRate - 0.2) < 1e-6 && snap.p50Ms >= 95.0 && snap.p95Ms >= 180.0,
+           QStringLiteral("Golden signals calculation mismatch"));
+
+    // 4.5. Retry backoff + jitter bounds
+    for (int a = 0; a < 4; ++a) {
+        const int d = AppDiagnostics::retryBackoffDelayMs(a, 400, 2000, 0.25);
+        expect(d >= 50 && d <= 2500, QStringLiteral("Retry backoff delay out of bounds: %1").arg(d));
+    }
+
+    // 5. ChatSession idempotent auto-retry on transient 503 + X-Request-Id trace header
+    using namespace ChatSettings;
+    QString error;
+    RoleLibrary library;
+    expect(library.open(QDir(root).filePath(QStringLiteral("retry.sqlite3")), error), error);
+    const auto roleId = library.add(QStringLiteral("RetryPet"), image(), error);
+    expect(!roleId.isEmpty(), error);
+    QSettings settings(QDir(root).filePath(QStringLiteral("retry.ini")), QSettings::IniFormat);
+    QTcpServer server;
+    if (!server.listen(QHostAddress::LocalHost)) {
+        qInfo("Skipping live loopback QTcpServer retry test in restricted sandbox (%s)",
+              qPrintable(server.errorString()));
+        return;
+    }
+    const auto local = QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort());
+    settings.setValue(baseUrlSetting, local);
+    settings.setValue(modelSetting, QStringLiteral("test-model"));
+    settings.setValue(consentEndpointSetting, chatEndpoint(local).toString(QUrl::FullyEncoded));
+
+    int hits = 0;
+    QStringList traceIds;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto* socket = server.nextPendingConnection();
+        QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, req = QByteArray{}]() mutable {
+            req += socket->readAll();
+            const auto headEnd = req.indexOf("\r\n\r\n");
+            const auto lenMatch = QRegularExpression(QStringLiteral("Content-Length: (\\d+)"),
+                QRegularExpression::CaseInsensitiveOption).match(QString::fromLatin1(req.left(headEnd)));
+            if (headEnd < 0 || !lenMatch.hasMatch() || req.size() - headEnd - 4 < lenMatch.captured(1).toInt()) {
+                return;
+            }
+            const auto tidMatch = QRegularExpression(QStringLiteral("X-Request-Id: ([A-Za-z0-9_-]+)"),
+                QRegularExpression::CaseInsensitiveOption).match(QString::fromLatin1(req.left(headEnd)));
+            if (tidMatch.hasMatch()) {
+                traceIds.append(tidMatch.captured(1));
+            }
+            ++hits;
+            if (hits == 1) {
+                socket->write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                const QByteArray events = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after retry\"}}]}\n\ndata: [DONE]\n\n";
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                    + QByteArray::number(events.size()) + "\r\nConnection: close\r\n\r\n" + events);
+            }
+            socket->disconnectFromHost();
+        });
+    });
+
+    ChatSession chat(library, settings);
+    chat.setRole(roleId);
+    QEventLoop loop;
+    QTimer guardTimer;
+    guardTimer.setSingleShot(true);
+    QObject::connect(&guardTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QString finalReply;
+    QString finalErr;
+    QObject::connect(&chat, &ChatSession::replyFinished, &loop, [&](const QString& text, const QString& err) {
+        finalReply = text;
+        finalErr = err;
+        loop.quit();
+    });
+    expect(chat.send(QStringLiteral("Ping"), error), error);
+    guardTimer.start(6000);
+    loop.exec();
+    expect(hits == 2 && finalErr.isEmpty() && finalReply == QStringLiteral("Recovered after retry"),
+           QStringLiteral("ChatSession did not transparently retry transient 503"));
+    expect(traceIds.size() == 2 && traceIds.at(0) == traceIds.at(1),
+           QStringLiteral("Retry did not preserve identical X-Request-Id across attempts"));
+    expect(waitUntil([&] {
+        QString hErr;
+        return library.chatHistory(roleId, 10, hErr).size() == 2;
+    }, 2000), QStringLiteral("Retried chat exchange did not persist cleanly once"));
+}
 #endif
 }
 
@@ -1342,7 +1521,8 @@ int main(int argc, char** argv)
 #ifdef Q_OS_MACOS
     if (args.value(1) == QStringLiteral("--rhythm-smoke")) {
         testCompanionRhythmAndFocusPolicy();
-        qInfo("Companion rhythm resolution, Focus anchor micro-move clamping, and SettingsStore migration passed");
+        testMultiPetFlockAi();
+        qInfo("Companion rhythm resolution, Focus clamping, SettingsStore migration, and Multi-Pet Flock AI passed");
         return 0;
     }
     if (args.value(1) == QStringLiteral("--cocoa-layer-smoke")) {
@@ -1357,6 +1537,13 @@ int main(int argc, char** argv)
         testSpeechText();
         testVoiceCaptions(speechFixture.path());
         qInfo("Speech text filtering, adaptive aside pause durations, and dual-engine caption/audio rhythm passed");
+        return 0;
+    }
+    if (args.value(1) == QStringLiteral("--engineering-smoke")) {
+        QTemporaryDir engFixture;
+        expect(engFixture.isValid(), QStringLiteral("Cannot create engineering test directory"));
+        testEngineeringResilienceAndObservability(engFixture.path());
+        qInfo("Error classification, secret redaction, CircuitBreaker, Golden Signals, and idempotent ChatSession retry passed");
         return 0;
     }
 #endif
@@ -1418,6 +1605,7 @@ int main(int argc, char** argv)
     testSpaceTransitRulesAndAnimation();
     testWindowSpaceAndLayerPolicy();
     testCompanionRhythmAndFocusPolicy();
+    testEngineeringResilienceAndObservability(fixture.path());
 #endif
     qInfo("Upgrade and restore, scoped data deletion, package safety and cancellation, and single-instance forwarding passed");
 }

@@ -1,8 +1,11 @@
 #pragma once
 
-#include <QNetworkAccessManager>
-#include <QJsonObject>
+#include "voice_backends.h"
+
 #include <QElapsedTimer>
+#include <QJsonObject>
+#include <QMap>
+#include <QNetworkAccessManager>
 #include <QObject>
 #include <QQueue>
 #include <QString>
@@ -61,7 +64,8 @@ public:
     void configure(QWidget& parent, const QString& roleId);
     bool available() const;
     void setQuiet(bool quiet);
-    void setPackagedVoices(const QString& roleId, const QJsonObject& voices);
+    void setPackagedVoices(const QString& roleId, const QJsonObject& voices, const QJsonObject& cardVoices = {});
+    void setPackagedVoiceFiles(const QString& roleId, const QMap<QString, QString>& refFilePaths);
     void begin(const QString& roleId);
     bool playRecording(const QByteArray& bytes, const QString& caption);
     void submit(const QString& text, bool finished);
@@ -95,10 +99,16 @@ private:
 
     void segment(bool allowShortPause);
     void launchNext();
+    void launchQwenRequest();
+    void launchGptSovitsRequest();
+    void switchGptSovitsWeight(const QString& endpointPath, const QString& weightsPath, bool isGpt);
     void startPause(Segment&& seg);
     void tickPause();
     void receive(bool last);
     void finishRequest();
+    void finishGptSovitsRequest();
+    bool feedPcmChunks(const QByteArray& pcmBytes, bool flushAll);
+    bool tryRoleCardVoiceFallback();
     void tick();
     void tickSystemSpeech();
     void tickStreamCaptions(qint64 played);
@@ -116,6 +126,7 @@ private:
     std::unique_ptr<RecordingOutput> recording_;
     QNetworkAccessManager network_;
     QNetworkReply* reply_ = nullptr;
+    QNetworkReply* weightReply_ = nullptr;
     QTimer phraseTimer_;
     QTimer firstAudioTimer_;
     QTimer streamTimer_;
@@ -125,14 +136,21 @@ private:
     QQueue<Segment> segments_;
     QQueue<Caption> captions_;
     Segment current_{};
+    SpeechBackendId activeBackend_ = SpeechBackendId::QwenLocal;
     QUrl url_;
+    QString currentRoleId_;
     QString packagedRole_;
     QJsonObject packagedVoices_;
+    QJsonObject cardVoices_;
+    QMap<QString, QString> packagedRefFiles_;
     QString chineseVoice_;
     QString japaneseVoice_;
+    QString lastGptWeights_;
+    QString lastSovitsWeights_;
     QString language_;
     QString text_;
     QByteArray pendingPcm_;
+    QByteArray pendingWav_;
     qint64 submittedFrames_ = 0;
     qint64 lastPlayedFrames_ = 0;
     qreal framesPerGlyph_ = 0;
@@ -148,4 +166,7 @@ private:
     bool usingSystem_ = false;
     bool systemReading_ = false;
     bool pausing_ = false;
+    bool retriedVoiceFallback_ = false;
+    bool decodingWav_ = false;
+    quint64 decodeGen_ = 0;
 };

@@ -24,6 +24,8 @@ namespace {
 using Files = QMap<QString, QByteArray>;
 constexpr qint64 maxPackageBytes = 256 * 1024 * 1024;
 constexpr qint64 maxJsonBytes = 128 * 1024;
+constexpr qint64 maxChatHistoryBytes = 4 * 1024 * 1024;
+constexpr int maxChatMessages = 5000;
 constexpr qint64 maxVoiceBytes = 16 * 1024 * 1024;
 constexpr int maxEntries = 220;
 
@@ -33,6 +35,7 @@ const QString behaviorPath = QStringLiteral("behavior.json");
 const QString voicesPath = QStringLiteral("voice/voices.json");
 const QString corpusPath = QStringLiteral("voice/corpus.json");
 const QString transcriptsPath = QStringLiteral("voice/transcripts.json");
+const QString chatHistoryPath = QStringLiteral("chat/history.json");
 
 QString archiveError(archive* zip)
 {
@@ -42,16 +45,88 @@ QString archiveError(archive* zip)
 bool allowedPath(const QString& path)
 {
     static const QRegularExpression pattern(QStringLiteral(
-        R"(\A(?:manifest\.json|role/card\.json|behavior\.json|voice/(?:voices|corpus|transcripts)\.json|assets/(?:default|idle|happy|sleepy)\.(?:gif|png|jpg|avif)|voice/(?:ref-(?:zh|ja)|corpus/(?:zh|ja)/[0-9]{3})\.wav)\z)"));
+        R"(\A(?:manifest\.json|role/card\.json|behavior\.json|chat/history\.json|voice/(?:voices|corpus|transcripts)\.json|assets/(?:default|idle|happy|sleepy)\.(?:gif|png|jpg|avif)|voice/(?:ref-(?:zh|ja|en)|corpus/(?:zh|ja|en)/[0-9]{3})\.wav)\z)"));
     return pattern.match(path).hasMatch();
 }
 
 qint64 fileLimit(const QString& path)
 {
+    if (path == chatHistoryPath) {
+        return maxChatHistoryBytes;
+    }
     if (path.endsWith(QStringLiteral(".json"))) {
         return maxJsonBytes;
     }
     return path.startsWith(QStringLiteral("voice/")) ? maxVoiceBytes : maxPetAssetBytes;
+}
+
+bool parseChatHistoryJson(const QByteArray& bytes, QList<ChatMessage>& out, QString& error)
+{
+    const auto doc = QJsonDocument::fromJson(bytes);
+    if (!doc.isObject()) {
+        error = QStringLiteral("角色包中的聊天记录格式无效。");
+        return false;
+    }
+    const auto root = doc.object();
+    if (root.value(QStringLiteral("schemaVersion")).toInt() != 1
+        || !root.value(QStringLiteral("messages")).isArray()) {
+        error = QStringLiteral("角色包中的聊天记录版本或结构不受支持。");
+        return false;
+    }
+    const auto arr = root.value(QStringLiteral("messages")).toArray();
+    if (arr.size() > maxChatMessages) {
+        error = QStringLiteral("角色包中的聊天记录条数超过上限（5000 条）。");
+        return false;
+    }
+    QList<ChatMessage> parsed;
+    parsed.reserve(arr.size());
+    for (const auto& item : arr) {
+        if (!item.isObject()) {
+            error = QStringLiteral("角色包中的聊天记录条目无效。");
+            return false;
+        }
+        const auto obj = item.toObject();
+        const QString speaker = obj.value(QStringLiteral("speaker")).toString();
+        const QString text = obj.value(QStringLiteral("text")).toString();
+        const QString createdAt = obj.value(QStringLiteral("createdAt")).toString().left(64);
+        const bool proactive = obj.value(QStringLiteral("proactive")).toBool(false);
+        if ((speaker != QStringLiteral("user") && speaker != QStringLiteral("assistant"))
+            || text.trimmed().isEmpty() || text.size() > 16000) {
+            error = QStringLiteral("角色包中的聊天记录包含无效发言方或过长内容。");
+            return false;
+        }
+        parsed.append({speaker, text, 0, createdAt, proactive});
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+QByteArray encodeChatHistoryJson(const QList<ChatMessage>& messages)
+{
+    QJsonArray arr;
+    const qsizetype start = messages.size() > maxChatMessages ? (messages.size() - maxChatMessages) : 0;
+    for (qsizetype i = start; i < messages.size(); ++i) {
+        const auto& m = messages.at(i);
+        if ((m.speaker != QStringLiteral("user") && m.speaker != QStringLiteral("assistant"))
+            || m.text.trimmed().isEmpty()) {
+            continue;
+        }
+        QJsonObject obj{
+            {QStringLiteral("speaker"), m.speaker},
+            {QStringLiteral("text"), m.text.left(16000)},
+        };
+        if (!m.createdAt.trimmed().isEmpty()) {
+            obj.insert(QStringLiteral("createdAt"), m.createdAt.left(64));
+        }
+        if (m.proactive) {
+            obj.insert(QStringLiteral("proactive"), true);
+        }
+        arr.append(obj);
+    }
+    return QJsonDocument(QJsonObject{
+        {QStringLiteral("schemaVersion"), 1},
+        {QStringLiteral("messages"), arr},
+    }).toJson(QJsonDocument::Compact);
 }
 
 bool report(const RolePackageProgress& progress, int value, QString& error)
@@ -312,7 +387,7 @@ bool validateRoleShare(const RoleShare& share, QString& error)
         const auto profile = it.value().toObject();
         const QString path = QStringLiteral("voice/ref-%1.wav").arg(tag);
         const QString transcript = profile.value(QStringLiteral("ref_text")).toString().trimmed();
-        if ((tag != QStringLiteral("zh") && tag != QStringLiteral("ja"))
+        if ((tag != QStringLiteral("zh") && tag != QStringLiteral("ja") && tag != QStringLiteral("en"))
             || profile.value(QStringLiteral("ref_audio")).toString() != path
             || transcript.isEmpty() || transcript.size() > 800 || !validWav(share.files.value(path))) {
             error = QStringLiteral("音色需要对应语言的参考 WAV 和准确转写。");
@@ -354,12 +429,111 @@ bool validateRoleShare(const RoleShare& share, QString& error)
     return true;
 }
 
+namespace {
+double wavDurationSeconds(const QByteArray& bytes)
+{
+    if (!validWav(bytes)) {
+        return 0.0;
+    }
+    const auto* raw = reinterpret_cast<const unsigned char*>(bytes.constData());
+    const qsizetype size = bytes.size();
+    quint32 byteRate = 0;
+    quint32 dataSize = 0;
+    qsizetype pos = 12;
+    while (pos + 8 <= size) {
+        const quint32 chunkSize = static_cast<quint32>(raw[pos + 4])
+            | (static_cast<quint32>(raw[pos + 5]) << 8)
+            | (static_cast<quint32>(raw[pos + 6]) << 16)
+            | (static_cast<quint32>(raw[pos + 7]) << 24);
+        if (bytes.mid(pos, 4) == "fmt " && chunkSize >= 16 && pos + 8 + 12 <= size) {
+            byteRate = static_cast<quint32>(raw[pos + 16])
+                | (static_cast<quint32>(raw[pos + 17]) << 8)
+                | (static_cast<quint32>(raw[pos + 18]) << 16)
+                | (static_cast<quint32>(raw[pos + 19]) << 24);
+        } else if (bytes.mid(pos, 4) == "data") {
+            dataSize = chunkSize;
+            break;
+        }
+        const qsizetype step = 8 + static_cast<qsizetype>(chunkSize) + (chunkSize & 1u);
+        if (step <= 8 || pos + step > size) {
+            break;
+        }
+        pos += step;
+    }
+    if (byteRate > 0 && dataSize > 0) {
+        return static_cast<double>(dataSize) / static_cast<double>(byteRate);
+    }
+    return static_cast<double>(qMax<qsizetype>(0, size - 44)) / 88200.0;
+}
+}
+
+bool ensureRoleReferenceVoices(RoleShare& share)
+{
+    bool changed = false;
+    qint64 totalBytes = 0;
+    for (const auto& blob : share.files) {
+        totalBytes += blob.size();
+    }
+    for (const auto& tag : {QStringLiteral("zh"), QStringLiteral("ja"), QStringLiteral("en")}) {
+        const QString refPath = QStringLiteral("voice/ref-%1.wav").arg(tag);
+        const auto existing = share.voices.value(tag).toObject();
+        const QString existingText = existing.value(QStringLiteral("ref_text")).toString().trimmed();
+        if (existing.value(QStringLiteral("ref_audio")).toString() == refPath
+            && !existingText.isEmpty() && existingText.size() <= 800
+            && validWav(share.files.value(refPath))) {
+            continue;
+        }
+        const QString prefix = QStringLiteral("voice/corpus/%1/").arg(tag);
+        QString bestKey;
+        QString bestText;
+        double bestScore = 1e9;
+        for (auto it = share.corpusTexts.constBegin(); it != share.corpusTexts.constEnd(); ++it) {
+            if (!it.key().startsWith(prefix)) {
+                continue;
+            }
+            const QString text = it.value().toString().trimmed();
+            if (text.isEmpty() || text.size() > 800) {
+                continue;
+            }
+            const QByteArray audio = share.files.value(it.key());
+            if (!validWav(audio)) {
+                continue;
+            }
+            const double sec = wavDurationSeconds(audio);
+            const double score = std::abs(sec - 5.0) + ((sec < 1.5 || sec > 15.0) ? 20.0 : 0.0);
+            if (score < bestScore) {
+                bestScore = score;
+                bestKey = it.key();
+                bestText = text;
+            }
+        }
+        if (bestKey.isEmpty()) {
+            continue;
+        }
+        const QByteArray refAudio = share.files.value(bestKey);
+        const bool replacing = share.files.contains(refPath);
+        const qint64 delta = refAudio.size() - (replacing ? share.files.value(refPath).size() : 0);
+        if ((!replacing && share.files.size() >= 200) || totalBytes + delta > 128 * 1024 * 1024) {
+            continue;
+        }
+        share.files.insert(refPath, refAudio);
+        totalBytes += delta;
+        share.voices.insert(tag, QJsonObject{
+            {QStringLiteral("ref_audio"), refPath},
+            {QStringLiteral("ref_text"), bestText},
+        });
+        changed = true;
+    }
+    return changed;
+}
+
 bool replaceRoleCorpusFolder(RoleShare& share, const QString& language, const QString& path, QString& error)
 {
     const QDir folder(path);
     const auto wavs = folder.entryInfoList({QStringLiteral("*.wav")}, QDir::Files | QDir::Readable | QDir::NoSymLinks,
                                            QDir::Name | QDir::IgnoreCase);
-    if ((language != QStringLiteral("zh") && language != QStringLiteral("ja")) || wavs.isEmpty() || wavs.size() > 200) {
+    if ((language != QStringLiteral("zh") && language != QStringLiteral("ja") && language != QStringLiteral("en"))
+        || wavs.isEmpty() || wavs.size() > 200) {
         error = QStringLiteral("请选择包含 1 到 200 段 WAV 的语音文件夹。");
         return false;
     }
@@ -394,10 +568,28 @@ bool replaceRoleCorpusFolder(RoleShare& share, const QString& language, const QS
         const auto oldKey = previousPaths.value(wav.fileName());
         if (share.corpusTexts.contains(oldKey) && audio == share.files.value(oldKey)) {
             candidate.corpusTexts.insert(key, share.corpusTexts.value(oldKey));
+        } else {
+            // Automatically pick up sidecar .txt or .lab transcript files when importing a folder.
+            const QString basePath = wav.absoluteDir().filePath(wav.completeBaseName());
+            for (const auto& ext : {QStringLiteral(".txt"), QStringLiteral(".lab")}) {
+                QFile sidecar(basePath + ext);
+                if (sidecar.open(QIODevice::ReadOnly) && sidecar.size() > 0 && sidecar.size() <= 16384) {
+                    QString text = QString::fromUtf8(sidecar.read(16384));
+                    if (text.startsWith(QChar(0xFEFF))) {
+                        text.remove(0, 1);
+                    }
+                    text = text.trimmed();
+                    if (!text.isEmpty() && text.size() <= 4000) {
+                        candidate.corpusTexts.insert(key, text);
+                        break;
+                    }
+                }
+            }
         }
         candidate.files.insert(key, audio);
         candidate.corpusNames.insert(key, wav.fileName());
     }
+    ensureRoleReferenceVoices(candidate);
     if (!validateRoleShare(candidate, error)) {
         return false;
     }
@@ -541,6 +733,11 @@ std::optional<RolePackage> readRolePackage(const QString& path, QString& error, 
             package.share.*(section.field) = doc.object();
         }
     }
+    if (files->contains(chatHistoryPath)) {
+        if (!parseChatHistoryJson(files->take(chatHistoryPath), package.chatHistory, error)) {
+            return std::nullopt;
+        }
+    }
     package.share.files = std::move(*files);
     if (!report(progress, 98, error) || !validateRoleShare(package.share, error)) {
         return std::nullopt;
@@ -549,7 +746,7 @@ std::optional<RolePackage> readRolePackage(const QString& path, QString& error, 
 }
 
 bool writeRolePackage(const QString& path, const RolePackage& package, bool includeCorpus, QString& error,
-                      const RolePackageProgress& progress)
+                      const RolePackageProgress& progress, bool includeChatHistory)
 {
     if (!report(progress, 0, error) || !validId(package.id) || package.name.trimmed().isEmpty() || package.name.size() > 80
         || !decodePetPixels(package.asset, error) || !validateRoleShare(package.share, error)) {
@@ -597,6 +794,15 @@ bool writeRolePackage(const QString& path, const RolePackage& package, bool incl
         addJson(corpusPath, package.share.corpusNames);
         addJson(transcriptsPath, package.share.corpusTexts);
     }
+    const bool withChatHistory = includeChatHistory && !package.chatHistory.isEmpty();
+    if (withChatHistory) {
+        const auto encodedChat = encodeChatHistoryJson(package.chatHistory);
+        if (encodedChat.size() > maxChatHistoryBytes) {
+            error = QStringLiteral("聊天记录超过 4 MiB 上限，无法一并打包。");
+            return false;
+        }
+        files.insert(chatHistoryPath, encodedChat);
+    }
     for (auto it = package.share.files.cbegin(); it != package.share.files.cend(); ++it) {
         if (includeCorpus || !it.key().startsWith(QStringLiteral("voice/corpus/"))) {
             files.insert(it.key(), it.value());
@@ -617,7 +823,8 @@ bool writeRolePackage(const QString& path, const RolePackage& package, bool incl
             || package.share.card.value(QStringLiteral("corePrompt")).toArray().isEmpty());
     const bool withTranscripts = includeCorpus && !package.share.corpusTexts.isEmpty();
     const auto speech = behavior.value(QStringLiteral("randomSpeech")).toObject();
-    const auto minimumVersion = speech.contains(QStringLiteral("withAi")) ? QStringLiteral("1.0.32")
+    const auto minimumVersion = withChatHistory ? QStringLiteral("1.0.34")
+        : speech.contains(QStringLiteral("withAi")) ? QStringLiteral("1.0.32")
         : behavior.contains(QStringLiteral("randomSpeech")) ? QStringLiteral("1.0.31")
         : extendedCard ? QStringLiteral("1.0.29")
         : withTranscripts ? QStringLiteral("1.0.28") : QStringLiteral("1.0.27");

@@ -76,30 +76,52 @@ constexpr EffectiveRhythm resolveEffectiveRhythm(const RhythmContext& ctx)
     return EffectiveRhythm::Daily;
 }
 
+struct BehaviorTuning {
+    double activityRecoveryRate = 1.0;      // 0.2 ~ 3.0
+    double activityConsumptionRate = 1.0;   // 0.2 ~ 3.0
+    double restThreshold = 25.0;            // 10 ~ 50 (%)
+
+    double moveSpeedScale = 1.0;            // 0.4 ~ 2.0
+    double moveFrequencyScale = 1.0;        // 0.3 ~ 2.5
+    double exploreRangeScale = 1.0;         // 0.4 ~ 2.0
+    bool allowCursorFollow = true;
+    bool allowCursorFlee = true;
+
+    bool proactiveSpeechEnabled = true;
+    int dailySpeechMinMin = 6;              // 1 ~ 60
+    int dailySpeechMaxMin = 12;             // 2 ~ 120
+    int playSpeechMinMin = 2;               // 1 ~ 30
+    int playSpeechMaxMin = 5;               // 2 ~ 60
+    double speechMinActivity = 35.0;        // 0 ~ 80 (%)
+
+    int flockLeaderIntervalSec = 22;        // 8 ~ 120
+    int multiPetBanterCooldownMin = 15;     // 3 ~ 60
+};
+
 constexpr RhythmProfile rhythmProfile(EffectiveRhythm rhythm)
 {
     switch (rhythm) {
     case EffectiveRhythm::Play:
         return {
-            8.5, 3.0, 1.15,
-            0.9, 2.6, 1.8, 3.4, 11.0,
-            120.0, 380.0, 0.35, 0.0, 0.42,
+            1.8, 2.6, 1.12,
+            2.2, 5.5, 4.0, 8.0, 18.0,
+            110.0, 340.0, 0.28, 0.0, 0.36,
             true, true, true,
-            120, 240, 35.0, 8.0
+            120, 300, 35.0, 6.0
         };
     case EffectiveRhythm::Daily:
         return {
-            5.5, 5.0, 0.90,
-            2.2, 5.5, 3.5, 7.0, 26.0,
-            80.0, 250.0, 0.14, 0.0, -0.08,
+            1.2, 2.4, 0.85,
+            6.0, 15.0, 10.0, 20.0, 42.0,
+            75.0, 230.0, 0.14, 0.0, -0.10,
             true, false, true,
-            720, 1200, 40.0, 6.0
+            360, 720, 35.0, 5.0
         };
     case EffectiveRhythm::Focus:
         return {
-            3.2, 6.8, 0.45,
-            8.0, 18.0, 12.0, 24.0, 75.0,
-            30.0, 85.0, 0.0, 95.0, -0.75,
+            0.8, 3.2, 0.42,
+            18.0, 38.0, 24.0, 45.0, 95.0,
+            28.0, 78.0, 0.0, 90.0, -0.82,
             false, false, false,
             0, 0, 100.0, 0.0
         };
@@ -107,12 +129,14 @@ constexpr RhythmProfile rhythmProfile(EffectiveRhythm rhythm)
     return {};
 }
 
+RhythmProfile applyBehaviorTuning(EffectiveRhythm rhythm, const BehaviorTuning& tuning);
+
 constexpr ActivityRates kibbleRates(Kibble kibble)
 {
     switch (kibble) {
-    case Kibble::Slow: return {3.2, 6.8};
-    case Kibble::High: return {8.5, 3.0};
-    case Kibble::None: return {5.5, 5.0};
+    case Kibble::Slow: return {0.8, 3.2};
+    case Kibble::High: return {1.8, 2.6};
+    case Kibble::None: return {1.2, 2.4};
     }
     return {};
 }
@@ -128,12 +152,14 @@ public:
     explicit PetMotionRules(QRandomGenerator& random);
     void resumeAt(QPointF position, double idleSeconds = 0.8);
     void interacted(bool dragged);
-    void setDestination(QPointF position, QPointF destination);
+    void setDestination(QPointF position, QPointF destination, double speedScale = 1.0, bool allowOffscreen = false);
     void cancelDestination();
     bool hasDestination() const { return destination_.has_value(); }
     void setKibble(Kibble kibble);
     void setRhythm(EffectiveRhythm rhythm);
     EffectiveRhythm rhythm() const { return rhythm_; }
+    void setTuning(const BehaviorTuning& tuning);
+    const BehaviorTuning& tuning() const { return tuning_; }
     void setAnchor(QPointF anchor);
     void setActivity(double value);
     double adjustActivity(double change);
@@ -153,7 +179,7 @@ private:
     QPointF explorationTarget(const QRectF& bounds, bool wide);
     QPointF edgeTarget(const QRectF& bounds);
     QPointF desiredVelocity(const MotionSpace& space);
-    void steer(QPointF desired, double acceleration, double dt);
+    void steer(QPointF desired, double acceleration, double dt, double customSmoothing = 0.18);
     void advanceToDestination(const MotionSpace& space, double dt);
 
     QRandomGenerator& random_;
@@ -164,6 +190,8 @@ private:
     QPointF velocity_;
     QPointF target_;
     std::optional<QPointF> destination_;
+    double destinationSpeedScale_ = 1.0;
+    bool destinationAllowOffscreen_ = false;
     QPointF lastTravelPoint_;
     std::optional<QPointF> previousCursor_;
     QPointF mouseVelocity_;
@@ -182,6 +210,7 @@ private:
     double wanderSpeed_ = 0;
     double activity_ = 78;
     EffectiveRhythm rhythm_ = EffectiveRhythm::Daily;
+    BehaviorTuning tuning_;
     RhythmProfile profile_ = rhythmProfile(EffectiveRhythm::Daily);
     double curiosity_ = 0;
 };

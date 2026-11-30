@@ -1,9 +1,12 @@
 #pragma once
 
+#include "app_diagnostics.h"
+
 #include <QElapsedTimer>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 #include <QUrl>
 
 class QNetworkReply;
@@ -33,11 +36,13 @@ public:
     QString roleId() const { return roleId_; }
     QString roleName() const { return roleName_; }
     QString summaryStatus() const { return summaryStatus_; }
-    bool busy() const { return active_ != nullptr; }
+    bool busy() const { return preparing_ || active_ != nullptr || retryTimer_.isActive(); }
     bool proactiveReply() const { return proactiveReply_; }
+    void resetResilienceForTesting();
 
     bool send(const QString& prompt, QString& error);
     bool speak();
+    bool speakBanter(const QString& promptHint);
     void setProactiveEnabled(bool enabled);
     void setVoiceFirst(bool enabled) { voiceFirst_ = enabled; }
     void stop();
@@ -54,6 +59,9 @@ signals:
 
 private:
     bool request(const QString& prompt, bool proactive, QString& error);
+    void startPreparedRequest(const QUrl& url, const QString& key, const QByteArray& payload,
+                              const QString& prompt, bool proactive, bool privateSession,
+                              const QString& traceId, int attempt);
     void finishReply(const QString& prompt, QString text, QString error, bool proactive, bool privateSession);
     void cancelRequests();
     void cancelRequest(QNetworkReply*& request);
@@ -65,9 +73,13 @@ private:
     QNetworkReply* active_ = nullptr;
     QNetworkReply* summaryReply_ = nullptr;
     QElapsedTimer summaryAttempt_;
+    QTimer retryTimer_;
+    CircuitBreaker breaker_{4, 20000};
     QString roleId_;
     QString roleName_;
     QString summaryStatus_;
+    quint64 requestGen_ = 0;
+    bool preparing_ = false;
     bool stopped_ = false;
     bool proactiveEnabled_ = true;
     bool proactiveReply_ = false;

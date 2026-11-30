@@ -127,8 +127,25 @@ QTreeWidget* importContents(QWidget& parent, const RolePackage& package)
     for (const auto& [label, description] : describeRoleBehavior(package.share.behavior)) {
         row(label, description);
     }
+    if (!package.chatHistory.isEmpty()) {
+        row(QStringLiteral("聊天记录（可选）"),
+            QStringLiteral("检测到 %1 条对话记录（默认不导入，可在下方预览并决定）").arg(package.chatHistory.size()));
+    }
     tree->resizeColumnToContents(0);
     return tree;
+}
+
+QString formatChatHistoryPreview(const QList<ChatMessage>& history, const QString& roleName)
+{
+    QStringList lines;
+    lines.reserve(history.size());
+    for (const auto& m : history) {
+        const QString who = m.speaker == QStringLiteral("user") ? QStringLiteral("【用户】")
+                                                                 : QStringLiteral("【%1】").arg(roleName);
+        const QString stamp = m.createdAt.trimmed().isEmpty() ? QString{} : (QStringLiteral(" ") + m.createdAt.trimmed());
+        lines.append(QStringLiteral("%1%2\n%3").arg(who, stamp, m.text));
+    }
+    return lines.join(QStringLiteral("\n\n---\n\n"));
 }
 
 }
@@ -177,6 +194,7 @@ QString importRolePackage(QWidget& parent, RoleLibrary& library, const QString& 
     name->setAlignment(Qt::AlignCenter);
     layout->addWidget(name);
     layout->addWidget(importContents(preview, *package), 1);
+    auto* inspectRow = new QHBoxLayout;
     if (!package->share.card.isEmpty()) {
         auto* inspect = new QPushButton(QStringLiteral("查看角色卡…"), &preview);
         QObject::connect(inspect, &QPushButton::clicked, &preview, [&] {
@@ -192,9 +210,50 @@ QString importRolePackage(QWidget& parent, RoleLibrary& library, const QString& 
             content->addWidget(done);
             dialog.exec();
         });
-        layout->addWidget(inspect);
+        inspectRow->addWidget(inspect);
     }
-    QString safety = QStringLiteral("角色包只读取支持的素材和配置。导入时不会运行脚本或上传文件。");
+    const bool hasPackagedChat = !package->chatHistory.isEmpty();
+    if (hasPackagedChat) {
+        auto* inspectChat = new QPushButton(QStringLiteral("预览包内聊天记录（%1 条）…").arg(package->chatHistory.size()), &preview);
+        QObject::connect(inspectChat, &QPushButton::clicked, &preview, [&] {
+            QDialog dialog(&preview);
+            dialog.setWindowTitle(QStringLiteral("包内聊天记录预览（共 %1 条）").arg(package->chatHistory.size()));
+            dialog.resize(650, 480);
+            auto* content = new QVBoxLayout(&dialog);
+            auto* warn = new QLabel(QStringLiteral("以下为分享包附带的聊天记录，请确认无他人隐私或垃圾信息后再决定是否导入："), &dialog);
+            warn->setWordWrap(true);
+            content->addWidget(warn);
+            auto* text = new QPlainTextEdit(formatChatHistoryPreview(package->chatHistory, package->name), &dialog);
+            text->setReadOnly(true);
+            content->addWidget(text);
+            auto* done = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+            QObject::connect(done, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            content->addWidget(done);
+            dialog.exec();
+        });
+        inspectRow->addWidget(inspectChat);
+    }
+    if (inspectRow->count() > 0) {
+        layout->addLayout(inspectRow);
+    } else {
+        delete inspectRow;
+    }
+
+    QCheckBox* importChatBox = nullptr;
+    if (hasPackagedChat) {
+        importChatBox = new QCheckBox(
+            QStringLiteral("同时导入包内的聊天记录（共 %1 条，默认不导入）").arg(package->chatHistory.size()), &preview);
+        importChatBox->setChecked(false);
+        layout->addWidget(importChatBox);
+        auto* chatWarn = new QLabel(
+            QStringLiteral("提示：检测到该角色包包含他人导出的聊天记录。为防止接受无关隐私或垃圾信息，默认已关闭导入；如需继承上下文，请先点击上方按钮预览后再勾选。"),
+            &preview);
+        chatWarn->setWordWrap(true);
+        chatWarn->setStyleSheet(QStringLiteral("color: #B86B1A;"));
+        layout->addWidget(chatWarn);
+    }
+
+    QString safety = QStringLiteral("角色包只读取支持的素材和配置，不包含 API 密钥，导入时不会运行脚本或上传文件。");
     if (!package->share.card.isEmpty()) {
         safety += QStringLiteral("启用 AI 聊天后，角色提示词会发送给你配置的 AI 服务。");
     }
@@ -208,10 +267,12 @@ QString importRolePackage(QWidget& parent, RoleLibrary& library, const QString& 
     auto* copy = buttons->addButton(match.isEmpty() ? QStringLiteral("导入角色") : QStringLiteral("保留为副本"),
                                     QDialogButtonBox::AcceptRole);
     bool replace = false;
+    QString existingName;
     if (!match.isEmpty()) {
         for (const auto& role : library.entries(error)) {
             if (role.id == match) {
-                auto* existing = new QLabel(QStringLiteral("更新「%1」时保留它的本机聊天记录。").arg(role.name), &preview);
+                existingName = role.name;
+                auto* existing = new QLabel(QStringLiteral("更新「%1」时将保留它的本机聊天记录。").arg(role.name), &preview);
                 existing->setTextFormat(Qt::PlainText);
                 existing->setWordWrap(true);
                 layout->addWidget(existing);
@@ -227,7 +288,31 @@ QString importRolePackage(QWidget& parent, RoleLibrary& library, const QString& 
     if (preview.exec() != QDialog::Accepted) {
         return {};
     }
-    const auto id = library.importPackage(*package, replace ? match : QString{}, error);
+
+    bool includeChatHistory = importChatBox && importChatBox->isChecked();
+    if (hasPackagedChat && includeChatHistory) {
+        QMessageBox confirm(&parent);
+        confirm.setWindowTitle(QStringLiteral("确认是否导入包内聊天记录"));
+        confirm.setIcon(QMessageBox::Warning);
+        confirm.setText(QStringLiteral("即将同时导入包内的 %1 条聊天记录").arg(package->chatHistory.size()));
+        confirm.setInformativeText(replace && !existingName.isEmpty()
+            ? QStringLiteral("这些记录将追加到本机「%1」的聊天记录中（不会删除原有记录）。请确认内容安全且不包含你不希望保留的他人隐私或垃圾信息。").arg(existingName)
+            : QStringLiteral("请确认你已预览并信任这些聊天记录，避免导入他人隐私或无关垃圾信息。你也可以选择仅导入角色本体。"));
+        auto* yesWithChat = confirm.addButton(QStringLiteral("导入角色和聊天记录"), QMessageBox::AcceptRole);
+        auto* onlyRole = confirm.addButton(QStringLiteral("仅导入角色（跳过聊天记录）"), QMessageBox::ActionRole);
+        confirm.addButton(QMessageBox::Cancel);
+        confirm.setDefaultButton(onlyRole);
+        confirm.exec();
+        if (confirm.clickedButton() == yesWithChat) {
+            includeChatHistory = true;
+        } else if (confirm.clickedButton() == onlyRole) {
+            includeChatHistory = false;
+        } else {
+            return {};
+        }
+    }
+
+    const auto id = library.importPackage(*package, replace ? match : QString{}, error, includeChatHistory);
     if (id.isEmpty()) {
         QMessageBox::warning(&parent, QStringLiteral("导入角色失败"), error);
     }
@@ -249,6 +334,7 @@ void exportRolePackage(QWidget& parent, RoleLibrary& library, const QString& id,
         package.share = library.shareFor(id, error, false);
     }
     const auto fileStats = error.isEmpty() ? library.shareFileStats(id, error) : ShareFileStats{};
+    const auto chatMessages = error.isEmpty() ? library.chatHistory(id, 5000, error, 0, true) : QList<ChatMessage>{};
     for (const auto slot : {ActionSlot::Idle, ActionSlot::Happy, ActionSlot::Sleepy}) {
         if (!error.isEmpty()) {
             break;
@@ -262,6 +348,10 @@ void exportRolePackage(QWidget& parent, RoleLibrary& library, const QString& id,
         QMessageBox::warning(&parent, QStringLiteral("无法读取角色"), error);
         return;
     }
+    qint64 chatApproxBytes = 0;
+    for (const auto& m : chatMessages) {
+        chatApproxBytes += m.text.toUtf8().size() + 64;
+    }
     QDialog exportDialog(&parent);
     exportDialog.setWindowTitle(QStringLiteral("导出分享包"));
     auto* layout = new QVBoxLayout(&exportDialog);
@@ -269,6 +359,10 @@ void exportRolePackage(QWidget& parent, RoleLibrary& library, const QString& id,
     details->setWordWrap(true);
     layout->addWidget(details);
     auto* include = new QCheckBox(QStringLiteral("包含完整语音语料"), &exportDialog);
+    auto* includeChat = new QCheckBox(&exportDialog);
+    includeChat->setChecked(false);
+    auto* privacyNote = new QLabel(&exportDialog);
+    privacyNote->setWordWrap(true);
     auto* size = new QLabel(&exportDialog);
     layout->addWidget(size);
     const auto count = fileStats.corpusCount;
@@ -278,22 +372,55 @@ void exportRolePackage(QWidget& parent, RoleLibrary& library, const QString& id,
     } else {
         include->hide();
     }
+    if (!chatMessages.isEmpty()) {
+        includeChat->setText(QStringLiteral("打包聊天记录（共 %1 条，默认不勾选）").arg(chatMessages.size()));
+        layout->addWidget(includeChat);
+    } else {
+        includeChat->hide();
+    }
+    layout->addWidget(privacyNote);
     qint64 baseBytes = package.asset.size() + fileStats.otherBytes;
     for (const auto& action : package.actions) {
         baseBytes += action.bytes.size();
     }
-    const auto showSize = [&] {
-        const qint64 bytes = baseBytes + (include->isChecked() ? fileStats.corpusBytes : 0);
+    const auto refreshExportUi = [&] {
+        const qint64 bytes = baseBytes
+            + (include->isChecked() ? fileStats.corpusBytes : 0)
+            + (includeChat->isChecked() ? chatApproxBytes : 0);
         size->setText(QStringLiteral("压缩前素材约 %1 MiB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1));
+        if (includeChat->isChecked()) {
+            privacyNote->setText(QStringLiteral("注意：已勾选打包聊天记录。分享给他人前请确认聊天内容不含个人隐私、账号信息或敏感内容（API 密钥绝不会被打包）。"));
+            privacyNote->setStyleSheet(QStringLiteral("color: #B86B1A;"));
+        } else {
+            privacyNote->setText(QStringLiteral("隐私保护：默认不打包聊天记录与任何 API 密钥，可放心分享给他人。"));
+            privacyNote->setStyleSheet(QString{});
+        }
     };
-    QObject::connect(include, &QCheckBox::toggled, &exportDialog, showSize);
-    showSize();
+    QObject::connect(include, &QCheckBox::toggled, &exportDialog, refreshExportUi);
+    QObject::connect(includeChat, &QCheckBox::toggled, &exportDialog, refreshExportUi);
+    refreshExportUi();
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &exportDialog);
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &exportDialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &exportDialog, &QDialog::reject);
     if (exportDialog.exec() != QDialog::Accepted) {
         return;
+    }
+    const bool includeChatHistory = includeChat->isChecked() && !chatMessages.isEmpty();
+    if (includeChatHistory) {
+        QMessageBox warn(&parent);
+        warn.setWindowTitle(QStringLiteral("隐私提醒：确认打包聊天记录"));
+        warn.setIcon(QMessageBox::Warning);
+        warn.setText(QStringLiteral("即将把 %1 条聊天记录打入此分享包").arg(chatMessages.size()));
+        warn.setInformativeText(QStringLiteral("接收该分享包的人将可以看到这些聊天记录。如果只是分享角色外观、设定和音色，建议点击「取消」并取消勾选。"));
+        auto* proceed = warn.addButton(QStringLiteral("确认包含聊天记录"), QMessageBox::AcceptRole);
+        auto* cancel = warn.addButton(QMessageBox::Cancel);
+        warn.setDefaultButton(cancel);
+        warn.exec();
+        if (warn.clickedButton() != proceed) {
+            return;
+        }
+        package.chatHistory = chatMessages;
     }
     QString filename = name;
     filename.replace(u'/', u'-').replace(u'\\', u'-').replace(u':', u'-');
@@ -318,13 +445,13 @@ void exportRolePackage(QWidget& parent, RoleLibrary& library, const QString& id,
     }
     using Saving = QPair<bool, QString>;
     const auto saved = waitForBackground<Saving>(parent, QStringLiteral("正在压缩并保存角色包…"),
-        [package = std::move(package), file, includeCorpus](QPromise<Saving>& promise) {
+        [package = std::move(package), file, includeCorpus, includeChatHistory](QPromise<Saving>& promise) {
             promise.setProgressRange(0, 100);
             Saving result;
             result.first = writeRolePackage(file, package, includeCorpus, result.second, [&](int progress) {
                 promise.setProgressValue(progress);
                 return !promise.isCanceled();
-            });
+            }, includeChatHistory);
             return result;
         });
     if (!saved) {

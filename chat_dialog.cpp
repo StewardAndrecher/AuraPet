@@ -5,7 +5,9 @@
 #include "role_library.h"
 
 #include <QCheckBox>
+#include <QCoreApplication>
 #include <QDialog>
+#include <QEventLoop>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -122,9 +124,11 @@ void configureChat(QSettings& settings, QWidget* parent)
 
 void showRoleChatHistory(ChatSession& chat, RoleLibrary& library, QSettings& settings, QWidget* parent)
 {
+    Q_UNUSED(parent);
     const QString roleId = chat.roleId();
     const QString roleName = chat.roleName();
-    QDialog dialog(parent);
+    QDialog dialog(nullptr);
+    dialog.setWindowModality(Qt::NonModal);
     dialog.setWindowTitle(QStringLiteral("%1 · 聊天记录").arg(roleName));
     dialog.resize(605, 485);
     auto* layout = new QVBoxLayout(&dialog);
@@ -232,5 +236,11 @@ void showRoleChatHistory(ChatSession& chat, RoleLibrary& library, QSettings& set
     render(false);
     updateSummary(chat.summaryStatus());
     automatic->setEnabled(!settings.value(privateChatSetting, false).toBool());
-    dialog.exec();
+    QEventLoop loop;
+    QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
+    dialog.show();
+    dialog.raise();
+    dialog.activateWindow();
+    loop.exec();
 }

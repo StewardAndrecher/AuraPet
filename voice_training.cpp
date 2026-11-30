@@ -1,29 +1,44 @@
 #include "voice_training.h"
 #include "background_task.h"
+#include "chat_credentials.h"
+#include "chat_session.h"
 #include "role_card_editor.h"
 #include "role_library.h"
 #include "role_package.h"
 #include "random_speech_dialog.h"
+#include "settings_store.h"
+#include "voice_service_dialog.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QEventLoop>
+#include <QPointer>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
-#include <QHBoxLayout>
 #include <QFileInfo>
+#include <QFormLayout>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
-#include <QRegularExpression>
+#include <QProcessEnvironment>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QTextCursor>
@@ -36,13 +51,27 @@
 #include <tuple>
 
 namespace {
+const QString asrEngineKey = QStringLiteral("asr/engine");
+const QString asrOnlyMissingKey = QStringLiteral("asr/onlyMissing");
+const QString asrUseChatApiKey = QStringLiteral("asr/useChatApi");
+const QString asrCustomUrlKey = QStringLiteral("asr/customApiUrl");
+const QString asrCloudModelKey = QStringLiteral("asr/cloudModel");
+const QString asrKeyPrefix = QStringLiteral("aurapet-asr:");
+
 QString pythonForTraining(const QDir& root)
 {
     const auto custom = qEnvironmentVariable("AURAPET_TRAIN_PYTHON");
     const QStringList candidates = {
-        custom, root.filePath(QStringLiteral("voice/runtime/python/bin/python3.12")),
+        custom,
+#ifdef Q_OS_WIN
+        root.filePath(QStringLiteral("voice/runtime/python/python.exe")),
+        QStandardPaths::findExecutable(QStringLiteral("python")),
+        QStandardPaths::findExecutable(QStringLiteral("python3")),
+#else
+        root.filePath(QStringLiteral("voice/runtime/python/bin/python3.12")),
         QStringLiteral("/opt/homebrew/bin/python3.12"), QStandardPaths::findExecutable(QStringLiteral("python3.12")),
         QStringLiteral("/opt/homebrew/bin/python3"), QStandardPaths::findExecutable(QStringLiteral("python3")),
+#endif
     };
     for (const auto& path : candidates) {
         const QFileInfo file(path);
@@ -51,6 +80,214 @@ QString pythonForTraining(const QDir& root)
         }
     }
     return {};
+}
+
+QString locateVoiceScript(const QDir& dataDir, const QString& scriptName)
+{
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    const QStringList candidates = {
+        appDir.filePath(QStringLiteral("../Resources/voice/") + scriptName),
+        appDir.filePath(QStringLiteral("voice/") + scriptName),
+        appDir.filePath(QStringLiteral("../voice/") + scriptName),
+        dataDir.filePath(QStringLiteral("voice/") + scriptName),
+        QDir::current().filePath(QStringLiteral("voice/") + scriptName),
+    };
+    for (const auto& path : candidates) {
+        const QFileInfo info(path);
+        if (info.isFile()) {
+            return info.canonicalFilePath();
+        }
+    }
+    return {};
+}
+
+QString deriveTranscriptionsUrl(const QString& rawBase)
+{
+    const QString trimmed = rawBase.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    QUrl url(trimmed, QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty()
+        || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
+        return {};
+    }
+    QString path = url.path();
+    while (path.endsWith(u'/') && path.size() > 1) {
+        path.chop(1);
+    }
+    if (path.endsWith(QStringLiteral("/audio/transcriptions"))) {
+        url.setPath(path);
+    } else if (path.endsWith(QStringLiteral("/chat/completions"))) {
+        path.chop(QStringLiteral("/chat/completions").size());
+        url.setPath(path + QStringLiteral("/audio/transcriptions"));
+    } else if (path.isEmpty() || path == QStringLiteral("/")) {
+        url.setPath(QStringLiteral("/v1/audio/transcriptions"));
+    } else {
+        url.setPath(path + QStringLiteral("/audio/transcriptions"));
+    }
+    url.setQuery({});
+    url.setFragment({});
+    return url.toString(QUrl::FullyEncoded);
+}
+
+AsrConfig loadAsrConfig(const QSettings& settings)
+{
+    AsrConfig cfg;
+    const int rawEngine = qBound(0, settings.value(asrEngineKey, 0).toInt(), 2);
+    cfg.engine = static_cast<AsrEngine>(rawEngine);
+    cfg.onlyMissing = settings.value(asrOnlyMissingKey, true).toBool();
+    cfg.useChatApi = settings.value(asrUseChatApiKey, true).toBool();
+    cfg.customApiUrl = settings.value(asrCustomUrlKey).toString().trimmed();
+    cfg.cloudModel = settings.value(asrCloudModelKey, QStringLiteral("whisper-1")).toString().trimmed();
+    if (cfg.cloudModel.isEmpty()) {
+        cfg.cloudModel = QStringLiteral("whisper-1");
+    }
+    return cfg;
+}
+
+void saveAsrConfig(QSettings& settings, const AsrConfig& cfg)
+{
+    settings.setValue(asrEngineKey, static_cast<int>(cfg.engine));
+    settings.setValue(asrOnlyMissingKey, cfg.onlyMissing);
+    settings.setValue(asrUseChatApiKey, cfg.useChatApi);
+    settings.setValue(asrCustomUrlKey, cfg.customApiUrl.trimmed());
+    settings.setValue(asrCloudModelKey, cfg.cloudModel.trimmed());
+    settings.sync();
+}
+
+bool resolveCloudAsrCredentials(const QSettings& settings, const AsrConfig& cfg,
+                                QString& outUrl, QString& outKey, QString& error)
+{
+    outUrl.clear();
+    outKey.clear();
+    if (cfg.useChatApi) {
+        const QString chatBase = settings.value(ChatSettings::baseUrlSetting).toString().trimmed();
+        const QUrl endpoint = chatEndpoint(chatBase);
+        if (!endpoint.isValid() || endpoint.isEmpty()) {
+            error = QStringLiteral("尚未配置有效的对话 API 地址。请先在聊天设置中绑定 API，或在「云端设置…」中填写独立的转写地址。");
+            return false;
+        }
+        outUrl = deriveTranscriptionsUrl(endpoint.toString(QUrl::FullyEncoded));
+        const bool usesKey = settings.value(ChatSettings::usesKeySetting, false).toBool();
+        if (usesKey) {
+            const bool localKey = settings.value(ChatSettings::localKeySetting, false).toBool();
+            QString keyErr;
+            if (!readChatKey(endpoint.toString(QUrl::FullyEncoded), localKey, outKey, keyErr)) {
+                error = QStringLiteral("读取对话 API 密钥失败：%1").arg(keyErr);
+                return false;
+            }
+        }
+        return !outUrl.isEmpty();
+    }
+
+    outUrl = deriveTranscriptionsUrl(cfg.customApiUrl);
+    if (outUrl.isEmpty()) {
+        error = QStringLiteral("请在「云端设置…」中填写有效的转写 API 地址（支持 /v1 或完整 /v1/audio/transcriptions）。");
+        return false;
+    }
+    QString keyErr;
+    readChatKey(asrKeyPrefix + outUrl, false, outKey, keyErr);
+    return true;
+}
+
+bool configureCloudAsrDialog(QWidget& parent, QSettings& settings, AsrConfig& cfg)
+{
+    QDialog dialog(&parent);
+    dialog.setWindowTitle(QStringLiteral("云端转写 API 设置"));
+    dialog.resize(470, 260);
+    auto* layout = new QFormLayout(&dialog);
+
+    auto* reuseChat = new QCheckBox(QStringLiteral("直接复用对话绑定的 API 地址与密钥"), &dialog);
+    reuseChat->setChecked(cfg.useChatApi);
+    layout->addRow(reuseChat);
+
+    const QString boundChatBase = settings.value(ChatSettings::baseUrlSetting).toString().trimmed();
+    const QString derivedChatUrl = deriveTranscriptionsUrl(chatEndpoint(boundChatBase).toString(QUrl::FullyEncoded));
+    auto* chatHint = new QLabel(derivedChatUrl.isEmpty()
+        ? QStringLiteral("当前未检测到已绑定的对话 API；如需独立配置，请取消上方勾选。")
+        : QStringLiteral("将自动调用：%1").arg(derivedChatUrl), &dialog);
+    chatHint->setWordWrap(true);
+    chatHint->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
+    layout->addRow(chatHint);
+
+    auto* customUrl = new QLineEdit(cfg.customApiUrl, &dialog);
+    customUrl->setPlaceholderText(QStringLiteral("例如：api.openai.com/v1 或兼容中转站地址"));
+    layout->addRow(QStringLiteral("独立转写地址"), customUrl);
+
+    QString existingCustomKey;
+    if (!cfg.customApiUrl.isEmpty()) {
+        QString ignoredErr;
+        readChatKey(asrKeyPrefix + deriveTranscriptionsUrl(cfg.customApiUrl), false, existingCustomKey, ignoredErr);
+    }
+    auto* customKey = new QLineEdit(&dialog);
+    customKey->setEchoMode(QLineEdit::Password);
+    customKey->setPlaceholderText(existingCustomKey.isEmpty()
+        ? QStringLiteral("填写转写服务 API Key（安全存入系统钥匙串）")
+        : QStringLiteral("已保存密钥（留空保持不变）"));
+    layout->addRow(QStringLiteral("独立 API Key"), customKey);
+
+    auto* modelPicker = new QComboBox(&dialog);
+    modelPicker->setEditable(true);
+    modelPicker->addItems({
+        QStringLiteral("whisper-1"),
+        QStringLiteral("FunAudioLLM/SenseVoiceSmall"),
+        QStringLiteral("whisper-large-v3-turbo"),
+        QStringLiteral("gpt-4o-mini-transcribe"),
+    });
+    modelPicker->setCurrentText(cfg.cloudModel.isEmpty() ? QStringLiteral("whisper-1") : cfg.cloudModel);
+    layout->addRow(QStringLiteral("转写模型名"), modelPicker);
+
+    auto* note = new QLabel(QStringLiteral(
+        "提示：OpenAI、硅基流动、Groq、OneAPI 等服务支持复用对话 API；"
+        "若对话绑定的是仅支持纯文本的接口（如 DeepSeek），请取消复用并单独填写支持 /audio/transcriptions 的地址。"), &dialog);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
+    layout->addRow(note);
+
+    const auto syncFields = [&] {
+        const bool custom = !reuseChat->isChecked();
+        customUrl->setEnabled(custom);
+        customKey->setEnabled(custom);
+        chatHint->setVisible(!custom);
+    };
+    QObject::connect(reuseChat, &QCheckBox::toggled, &dialog, syncFields);
+    syncFields();
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    layout->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const bool useChat = reuseChat->isChecked();
+        const QString model = modelPicker->currentText().trimmed();
+        if (model.isEmpty()) {
+            QMessageBox::information(&dialog, QStringLiteral("云端转写设置"), QStringLiteral("请填写转写模型名。"));
+            return;
+        }
+        if (!useChat) {
+            const QString normalized = deriveTranscriptionsUrl(customUrl->text());
+            if (normalized.isEmpty()) {
+                QMessageBox::information(&dialog, QStringLiteral("云端转写设置"),
+                    QStringLiteral("请填写有效的 http(s) 转写 API 地址。"));
+                return;
+            }
+            const QString typedKey = customKey->text().trimmed();
+            if (!typedKey.isEmpty()) {
+                QString keyErr;
+                if (!saveChatKey(asrKeyPrefix + normalized, typedKey, keyErr)) {
+                    QMessageBox::warning(&dialog, QStringLiteral("无法保存密钥"), keyErr);
+                    return;
+                }
+            }
+        }
+        cfg.useChatApi = useChat;
+        cfg.customApiUrl = customUrl->text().trimmed();
+        cfg.cloudModel = model;
+        saveAsrConfig(settings, cfg);
+        dialog.accept();
+    });
+
+    return dialog.exec() == QDialog::Accepted;
 }
 
 QByteArray readDatasetFile(const QString& root, const QString& relative, qint64 limit)
@@ -73,7 +310,7 @@ bool importTranscriptDataset(RoleShare& share, const QString& chosen, QString& e
         return false;
     }
     bool found = false;
-    for (const auto& tag : {QStringLiteral("zh"), QStringLiteral("ja")}) {
+    for (const auto& tag : {QStringLiteral("zh"), QStringLiteral("ja"), QStringLiteral("en")}) {
         QList<QJsonObject> rows;
         for (const auto& name : {QStringLiteral("train_raw.jsonl"), QStringLiteral("validation_raw.jsonl")}) {
             const auto filename = tag + u'/' + name;
@@ -134,7 +371,7 @@ bool importTranscriptDataset(RoleShare& share, const QString& chosen, QString& e
         }
     }
     if (!found) {
-        error = QStringLiteral("所选目录需要包含 zh 或 ja 子目录，以及 train_raw.jsonl 或 validation_raw.jsonl。");
+        error = QStringLiteral("所选目录需要包含 zh、ja 或 en 子目录，以及 train_raw.jsonl 或 validation_raw.jsonl。");
     }
     return found && validateRoleShare(share, error);
 }
@@ -153,25 +390,57 @@ VoiceTraining::VoiceTraining(const QString& dataPath) : dataPath_(dataPath)
     });
     connect(&process_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus state) {
         readOutput();
+        const bool ok = !stopping_ && code == 0 && state == QProcess::NormalExit;
         output_ += stopping_ ? QStringLiteral("\n训练已取消。")
-            : code == 0 && state == QProcess::NormalExit ? QStringLiteral("\n训练成功，结果已保存。")
-                                                         : QStringLiteral("\n训练未完成，请查看上方日志。");
+            : ok ? QStringLiteral("\n训练任务已完成，结果已保存。")
+                 : QStringLiteral("\n训练未完成，请查看上方日志。");
         emit changed();
+        emit trainingFinished(ok, roleId_, activeBackend_, folder_);
+    });
+
+    asrProcess_.setProcessChannelMode(QProcess::MergedChannels);
+    connect(&asrProcess_, &QProcess::readyReadStandardOutput, this, &VoiceTraining::readAsrOutput);
+    connect(&asrProcess_, &QProcess::stateChanged, this, [this] { emit changed(); });
+    connect(&asrProcess_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            asrOutput_ += QStringLiteral("\n无法启动语音识别脚本。%1").arg(asrProcess_.errorString());
+            emit changed();
+        }
+    });
+    connect(&asrProcess_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus state) {
+        readAsrOutput();
+        const bool ok = !asrStopping_ && code == 0 && state == QProcess::NormalExit
+            && QFileInfo::exists(asrResultPath_);
+        asrOutput_ += asrStopping_ ? QStringLiteral("\n已取消自动识别。")
+            : ok ? QStringLiteral("\n识别完成，正在写回台词…")
+                 : QStringLiteral("\n自动识别未完成，请查看上方日志。");
+        emit changed();
+        emit transcriptionFinished(ok, asrRoleId_, asrResultPath_);
     });
 }
 
 VoiceTraining::~VoiceTraining()
 {
     cancel();
+    cancelTranscription();
     if (process_.state() != QProcess::NotRunning && !process_.waitForFinished(2000)) {
         process_.kill();
         process_.waitForFinished(1000);
+    }
+    if (asrProcess_.state() != QProcess::NotRunning && !asrProcess_.waitForFinished(2000)) {
+        asrProcess_.kill();
+        asrProcess_.waitForFinished(1000);
     }
 }
 
 bool VoiceTraining::running() const
 {
     return process_.state() != QProcess::NotRunning;
+}
+
+bool VoiceTraining::transcribing() const
+{
+    return asrProcess_.state() != QProcess::NotRunning;
 }
 
 QString VoiceTraining::folderFor(const QString& roleId) const
@@ -190,6 +459,12 @@ QString VoiceTraining::folderFor(const QString& roleId) const
 
 QString VoiceTraining::logFor(const QString& roleId) const
 {
+    if (roleId == asrRoleId_ && (transcribing() || !asrOutput_.isEmpty()) && (!running() || roleId != roleId_)) {
+        if (roleId == roleId_ && !output_.isEmpty()) {
+            return asrOutput_ + QStringLiteral("\n\n") + output_;
+        }
+        return asrOutput_;
+    }
     if (roleId == roleId_) {
         return output_;
     }
@@ -218,34 +493,72 @@ void VoiceTraining::readOutput()
     }
 }
 
+void VoiceTraining::readAsrOutput()
+{
+    const auto raw = asrProcess_.readAllStandardOutput();
+    if (!raw.isEmpty()) {
+        asrOutput_ = (asrOutput_ + QString::fromUtf8(raw)).right(48000);
+        emit changed();
+    }
+}
+
 bool VoiceTraining::start(const QString& roleId, QString& error)
 {
-    if (running() || dataPath_.isEmpty()) {
-        error = QStringLiteral("已有训练任务在运行，或本机数据目录不可用。");
+    return start(roleId, TrainingBackendId::QwenMlxLora, {}, error);
+}
+
+bool VoiceTraining::start(const QString& roleId, TrainingBackendId backend,
+                          const GptSovitsTrainingConfig& gsvConfig, QString& error)
+{
+    if (running() || transcribing() || dataPath_.isEmpty()) {
+        error = QStringLiteral("已有训练或自动识别任务在运行，或本机数据目录不可用。");
         return false;
     }
     const QDir data(dataPath_);
     const auto python = pythonForTraining(data);
-    const auto script = QFileInfo(QDir(QCoreApplication::applicationDirPath())
-         .filePath(QStringLiteral("../Resources/voice/train_role.py"))).canonicalFilePath();
+    const QString scriptName = (backend == TrainingBackendId::GptSovitsV2Pro)
+        ? QStringLiteral("train_gptsovits.py")
+        : QStringLiteral("train_role.py");
+    const auto script = locateVoiceScript(data, scriptName);
     if (python.isEmpty() || script.isEmpty()) {
-        error = QStringLiteral("训练需要 Python 3.11 或 3.12。安装语音运行时或 Homebrew Python 后重试。");
+        error = (backend == TrainingBackendId::GptSovitsV2Pro)
+            ? QStringLiteral("需要可用的 Python 3 运行时及 voice/train_gptsovits.py。")
+            : QStringLiteral("训练需要 Python 3.11 或 3.12。安装语音运行时或 Homebrew Python 后重试。");
         return false;
     }
     const auto key = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))
         + u'-' + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
     roleId_ = roleId;
+    activeBackend_ = backend;
     static const QRegularExpression safeRole(QStringLiteral("\\A[a-z0-9-]{1,40}\\z"));
     if (!safeRole.match(roleId).hasMatch()) {
         error = QStringLiteral("无法识别角色编号。");
         return false;
     }
     folder_ = data.filePath(QStringLiteral("voice-training/jobs/") + roleId + u'/' + key);
-    output_ = QStringLiteral("正在检查语料和训练环境…\n");
+    output_ = (backend == TrainingBackendId::GptSovitsV2Pro)
+        ? QStringLiteral("正在准备 GPT-SoVITS (%1) 语料与训练任务…\n").arg(gsvConfig.variant)
+        : QStringLiteral("正在检查语料和千问 MLX 训练环境…\n");
     stopping_ = false;
-    process_.start(python, {QStringLiteral("-u"), script, QStringLiteral("--database"),
-        data.filePath(QStringLiteral("roles.sqlite3")), QStringLiteral("--role"), roleId,
-        QStringLiteral("--job"), folder_, QStringLiteral("--cache"), data.filePath(QStringLiteral("voice-training/runtime"))});
+
+    QStringList args = {
+        QStringLiteral("-u"), script,
+        QStringLiteral("--database"), data.filePath(QStringLiteral("roles.sqlite3")),
+        QStringLiteral("--role"), roleId,
+        QStringLiteral("--job"), folder_,
+    };
+    if (backend == TrainingBackendId::GptSovitsV2Pro) {
+        args << QStringLiteral("--variant") << (gsvConfig.variant.isEmpty() ? QStringLiteral("v2ProPlus") : gsvConfig.variant)
+             << QStringLiteral("--device") << (gsvConfig.device.isEmpty() ? QStringLiteral("auto") : gsvConfig.device)
+             << QStringLiteral("--gpt-epochs") << QString::number(qBound(1, gsvConfig.gptEpochs, 50))
+             << QStringLiteral("--sovits-epochs") << QString::number(qBound(1, gsvConfig.sovitsEpochs, 25));
+        if (!gsvConfig.rootDir.trimmed().isEmpty()) {
+            args << QStringLiteral("--gsv-root") << gsvConfig.rootDir.trimmed();
+        }
+    } else {
+        args << QStringLiteral("--cache") << data.filePath(QStringLiteral("voice-training/runtime"));
+    }
+    process_.start(python, args);
     return true;
 }
 
@@ -257,11 +570,109 @@ void VoiceTraining::cancel()
     }
 }
 
-void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRoleId, VoiceTraining& training)
+bool VoiceTraining::startTranscription(const QString& roleId, const AsrConfig& config,
+                                       const QString& resolvedApiUrl, const QString& apiKey, QString& error)
 {
-    QDialog dialog(&parent);
+    if (running() || transcribing() || dataPath_.isEmpty()) {
+        error = QStringLiteral("已有识别或训练任务在运行，或本机数据目录不可用。");
+        return false;
+    }
+    static const QRegularExpression safeRole(QStringLiteral("\\A[A-Za-z0-9_-]{1,64}\\z"));
+    if (!safeRole.match(roleId).hasMatch()) {
+        error = QStringLiteral("无法识别角色编号。");
+        return false;
+    }
+    const QDir data(dataPath_);
+    const auto python = pythonForTraining(data);
+    const auto script = locateVoiceScript(data, QStringLiteral("transcribe_role.py"));
+    if (python.isEmpty() || script.isEmpty()) {
+        error = QStringLiteral("自动识别需要可用的 Python 3 运行时及 voice/transcribe_role.py。");
+        return false;
+    }
+    const QDir jobDir(data.filePath(QStringLiteral("voice-asr/jobs/") + roleId));
+    if (!QDir().mkpath(jobDir.absolutePath())) {
+        error = QStringLiteral("无法创建自动识别临时目录。");
+        return false;
+    }
+    const auto stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))
+        + u'-' + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    asrRoleId_ = roleId;
+    asrResultPath_ = jobDir.filePath(stamp + QStringLiteral(".json"));
+    asrOutput_ = QStringLiteral("正在启动多语种语音自动识别…\n");
+    asrStopping_ = false;
+
+    QString engineArg = QStringLiteral("sensevoice");
+    if (config.engine == AsrEngine::FasterWhisperTurbo) {
+        engineArg = QStringLiteral("whisper");
+    } else if (config.engine == AsrEngine::CloudApi) {
+        engineArg = QStringLiteral("cloud");
+    }
+
+    QStringList args = {
+        QStringLiteral("-u"), script,
+        QStringLiteral("--database"), data.filePath(QStringLiteral("roles.sqlite3")),
+        QStringLiteral("--role"), roleId,
+        QStringLiteral("--engine"), engineArg,
+        QStringLiteral("--cache"), data.filePath(QStringLiteral("voice-asr/runtime")),
+        QStringLiteral("--output"), asrResultPath_,
+    };
+    if (config.onlyMissing) {
+        args.append(QStringLiteral("--only-missing"));
+    }
+    if (config.engine == AsrEngine::FasterWhisperTurbo) {
+        args.append(QStringLiteral("--whisper-model"));
+        args.append(config.whisperModel.isEmpty() ? QStringLiteral("large-v3-turbo") : config.whisperModel);
+    } else if (config.engine == AsrEngine::CloudApi) {
+        args.append(QStringLiteral("--api-url"));
+        args.append(resolvedApiUrl);
+        args.append(QStringLiteral("--api-model"));
+        args.append(config.cloudModel.isEmpty() ? QStringLiteral("whisper-1") : config.cloudModel);
+    }
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+#ifdef Q_OS_MACOS
+    const QString curPath = env.value(QStringLiteral("PATH"));
+    env.insert(QStringLiteral("PATH"), QStringLiteral("/opt/homebrew/bin:/usr/local/bin:") + curPath);
+#endif
+    if (config.engine == AsrEngine::CloudApi && !apiKey.isEmpty()) {
+        env.insert(QStringLiteral("AURAPET_ASR_API_KEY"), apiKey);
+    } else {
+        env.remove(QStringLiteral("AURAPET_ASR_API_KEY"));
+    }
+    asrProcess_.setProcessEnvironment(env);
+    asrProcess_.start(python, args);
+    emit changed();
+    return true;
+}
+
+void VoiceTraining::cancelTranscription()
+{
+    if (transcribing()) {
+        asrStopping_ = true;
+        asrProcess_.terminate();
+    }
+}
+
+void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRoleId, VoiceTraining& training,
+                  std::function<void()> onRoleChanged)
+{
+    Q_UNUSED(parent);
+    static QPointer<QDialog> activeRoleCard;
+    if (activeRoleCard) {
+        activeRoleCard->show();
+        activeRoleCard->raise();
+        activeRoleCard->activateWindow();
+        return;
+    }
+    SettingsStore storedSettings;
+    auto& settings = storedSettings.native();
+    AsrConfig asrConfig = loadAsrConfig(settings);
+
+    QDialog dialog(nullptr);
+    dialog.setWindowModality(Qt::NonModal);
+    activeRoleCard = &dialog;
     dialog.setWindowTitle(QStringLiteral("角色卡"));
-    dialog.resize(885, 780);
+    dialog.resize(910, 810);
     auto* layout = new QVBoxLayout(&dialog);
     auto* roleRow = new QHBoxLayout;
     auto* rolePicker = new QComboBox(&dialog);
@@ -289,7 +700,7 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     split->setChildrenCollapsible(false);
     auto* card = new QPlainTextEdit(split);
     card->setReadOnly(true);
-    card->setMinimumHeight(150);
+    card->setMinimumHeight(140);
     card->setObjectName(QStringLiteral("roleCardDetails"));
     card->setAccessibleName(QStringLiteral("完整角色资料"));
     split->addWidget(card);
@@ -307,30 +718,86 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     recordings->header()->resizeSection(0, 130);
     recordings->header()->resizeSection(1, 245);
     corpusLayout->addWidget(recordings, 1);
-    auto* hint = new QLabel(QStringLiteral("双击录音可编辑台词。台词齐全后可按语言训练音色。"), corpus);
+
+    // Multi-engine auto-transcription toolbar (SenseVoiceSmall ONNX / faster-whisper large-v3-turbo / Cloud API)
+    auto* asrBar = new QHBoxLayout;
+    asrBar->setSpacing(8);
+    asrBar->addWidget(new QLabel(QStringLiteral("台词识别引擎"), corpus));
+    auto* enginePicker = new QComboBox(corpus);
+    enginePicker->setObjectName(QStringLiteral("asrEnginePicker"));
+    enginePicker->addItem(QStringLiteral("SenseVoiceSmall 本地离线（~230MB，中/日/英通用）"), static_cast<int>(AsrEngine::SenseVoiceOnnx));
+    enginePicker->addItem(QStringLiteral("Whisper large-v3-turbo 本地离线（~1.5GB，高精度）"), static_cast<int>(AsrEngine::FasterWhisperTurbo));
+    enginePicker->addItem(QStringLiteral("云端转写 API（默认复用对话 API，0MB 占用）"), static_cast<int>(AsrEngine::CloudApi));
+    enginePicker->setCurrentIndex(qMax(0, enginePicker->findData(static_cast<int>(asrConfig.engine))));
+    asrBar->addWidget(enginePicker, 1);
+
+    auto* onlyMissingCheck = new QCheckBox(QStringLiteral("仅识别待填写"), corpus);
+    onlyMissingCheck->setChecked(asrConfig.onlyMissing);
+    onlyMissingCheck->setToolTip(QStringLiteral("取消勾选将重新识别并覆盖已有台词"));
+    asrBar->addWidget(onlyMissingCheck);
+
+    auto* cloudConfigBtn = new QPushButton(QStringLiteral("云端设置…"), corpus);
+    cloudConfigBtn->setToolTip(QStringLiteral("选择复用当前对话 API，或填写独立转写 API 与模型名"));
+    asrBar->addWidget(cloudConfigBtn);
+
+    auto* autoTranscribeBtn = new QPushButton(QStringLiteral("自动识别台词"), corpus);
+    autoTranscribeBtn->setObjectName(QStringLiteral("autoTranscribeVoice"));
+    asrBar->addWidget(autoTranscribeBtn);
+    corpusLayout->addLayout(asrBar);
+
+    auto* hint = new QLabel(QStringLiteral(
+        "导入目录会自动匹配同名 .txt/.lab 台词；缺少台词时可直接选上方引擎一键自动识别（支持中/日/英），双击任意行仍可手动微调。"), corpus);
     hint->setWordWrap(true);
     corpusLayout->addWidget(hint);
     split->addWidget(corpus);
-    split->setSizes({285, 385});
+    split->setSizes({260, 420});
     layout->addWidget(split, 1);
 
     auto* log = new QPlainTextEdit(&dialog);
     log->setReadOnly(true);
-    log->setMaximumHeight(130);
+    log->setMaximumHeight(135);
     log->hide();
     layout->addWidget(log);
+
+    TrainingBackendId trainingBackend = loadTrainingBackend(settings);
+    GptSovitsTrainingConfig gsvTrainCfg = loadGptSovitsTrainingConfig(settings);
+    auto* trainBar = new QHBoxLayout;
+    trainBar->setSpacing(8);
+    trainBar->addWidget(new QLabel(QStringLiteral("音色训练引擎"), &dialog));
+    auto* trainEnginePicker = new QComboBox(&dialog);
+    trainEnginePicker->setObjectName(QStringLiteral("trainEnginePicker"));
+    const auto& trainBackends = availableTrainingBackends();
+    int trainIdx = 0;
+    for (int i = 0; i < trainBackends.size(); ++i) {
+        trainEnginePicker->addItem(trainBackends[i].displayName, static_cast<int>(trainBackends[i].id));
+        if (trainBackends[i].id == trainingBackend) {
+            trainIdx = i;
+        }
+    }
+    trainEnginePicker->setCurrentIndex(trainIdx);
+    trainBar->addWidget(trainEnginePicker, 1);
+    auto* gsvInstallBtn = new QPushButton(&dialog);
+    gsvInstallBtn->setToolTip(QStringLiteral("一键下载安装 GPT-SoVITS v2Pro / v2ProPlus 并管理本机服务"));
+    trainBar->addWidget(gsvInstallBtn);
+    auto* trainConfigBtn = new QPushButton(QStringLiteral("训练设置…"), &dialog);
+    trainConfigBtn->setToolTip(QStringLiteral("配置 GPT-SoVITS 目录、v2Pro/v2ProPlus 版本与训练轮数"));
+    trainBar->addWidget(trainConfigBtn);
+    layout->addLayout(trainBar);
+
     auto* row = new QHBoxLayout;
     auto* import = new QPushButton(QStringLiteral("导入语音…"), &dialog);
     auto* importOptions = new QMenu(import);
     auto* importChinese = importOptions->addAction(QStringLiteral("导入或替换中文 WAV 文件夹…"));
     auto* importJapanese = importOptions->addAction(QStringLiteral("导入或替换日文 WAV 文件夹…"));
+    auto* importEnglish = importOptions->addAction(QStringLiteral("导入或替换英文 WAV 文件夹…"));
+    importOptions->addSeparator();
     auto* importDataset = importOptions->addAction(QStringLiteral("导入录音与台词（JSONL）…"));
     import->setMenu(importOptions);
     auto* start = new QPushButton(QStringLiteral("一键训练音色"), &dialog);
     start->setObjectName(QStringLiteral("trainRoleVoice"));
     auto* stop = new QPushButton(QStringLiteral("取消训练"), &dialog);
     auto* reveal = new QPushButton(QStringLiteral("打开训练目录"), &dialog);
-    auto* showLog = new QPushButton(QStringLiteral("训练日志"), &dialog);
+    auto* showLog = new QPushButton(QStringLiteral("任务日志"), &dialog);
     showLog->setCheckable(true);
     auto* close = new QPushButton(QStringLiteral("关闭"), &dialog);
     for (auto* button : {import, start, stop, reveal, showLog, close}) {
@@ -342,11 +809,36 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     int missing = 0;
     const auto update = [&] {
         const auto roleId = selectedRole();
-        const bool current = training.roleId() == roleId;
-        start->setEnabled(count > 0 && !missing && !training.running());
-        stop->setEnabled(current && training.running());
-        import->setEnabled(edit->isEnabled() && !stop->isEnabled());
+        const bool trainingHere = training.running() && training.roleId() == roleId;
+        const bool asrHere = training.transcribing() && training.transcriptionRoleId() == roleId;
+        const bool busyAny = training.running() || training.transcribing();
+        const bool cloudSelected = static_cast<AsrEngine>(enginePicker->currentData().toInt()) == AsrEngine::CloudApi;
+        const bool gsvTrainSelected = static_cast<TrainingBackendId>(trainEnginePicker->currentData().toInt()) == TrainingBackendId::GptSovitsV2Pro;
+
+        start->setEnabled(count > 0 && count > missing && !busyAny);
+        stop->setEnabled(trainingHere);
+        import->setEnabled(edit->isEnabled() && !busyAny);
         reveal->setEnabled(!training.folderFor(roleId).isEmpty());
+        enginePicker->setEnabled(!busyAny);
+        onlyMissingCheck->setEnabled(!busyAny);
+        cloudConfigBtn->setVisible(cloudSelected);
+        cloudConfigBtn->setEnabled(!busyAny);
+        trainEnginePicker->setEnabled(!busyAny);
+        gsvInstallBtn->setVisible(gsvTrainSelected);
+        gsvInstallBtn->setEnabled(!busyAny);
+        gsvInstallBtn->setText(isManagedGptSovitsInstalled() ? QStringLiteral("本机服务 / 更新…") : QStringLiteral("一键下载安装…"));
+        trainConfigBtn->setVisible(gsvTrainSelected);
+        trainConfigBtn->setEnabled(!busyAny);
+
+        if (asrHere) {
+            autoTranscribeBtn->setText(QStringLiteral("停止识别"));
+            autoTranscribeBtn->setEnabled(true);
+        } else {
+            autoTranscribeBtn->setText(QStringLiteral("自动识别台词"));
+            const bool hasTarget = onlyMissingCheck->isChecked() ? (missing > 0) : (count > 0);
+            autoTranscribeBtn->setEnabled(hasTarget && !busyAny);
+        }
+
         if (showLog->isChecked()) {
             const auto message = training.logFor(roleId);
             if (log->toPlainText() != message) {
@@ -376,7 +868,8 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
         missing = 0;
         QStringList counts;
         for (const auto& [tag, language] : {qMakePair(QStringLiteral("zh"), QStringLiteral("中文")),
-                                           qMakePair(QStringLiteral("ja"), QStringLiteral("日文"))}) {
+                                           qMakePair(QStringLiteral("ja"), QStringLiteral("日文")),
+                                           qMakePair(QStringLiteral("en"), QStringLiteral("英文"))}) {
             const auto prefix = QStringLiteral("voice/corpus/%1/").arg(tag);
             const auto reference = share.voices.value(tag).toObject();
             auto* group = new QTreeWidgetItem(recordings, {language});
@@ -405,14 +898,191 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
                 group->setText(1, QStringLiteral("%1 段训练录音").arg(index));
                 group->setExpanded(true);
             }
-            counts.append(QStringLiteral("%1 %2 段").arg(language).arg(index));
+            if (index > 0 || !reference.isEmpty()) {
+                counts.append(QStringLiteral("%1 %2 段").arg(language).arg(index));
+            }
         }
         summary->setText(count > 0
             ? QStringLiteral("角色语音　%1　·　%2 段待填写台词").arg(counts.join(QStringLiteral("　·　"))).arg(missing)
             : QStringLiteral("角色语音　此角色还没有训练录音，可导入本地 WAV 文件夹，或在上方选择其他角色。"));
         update();
     };
+
     QObject::connect(&training, &VoiceTraining::changed, &dialog, update);
+    QObject::connect(&training, &VoiceTraining::trainingFinished, &dialog,
+        [&](bool ok, const QString& finishedRoleId, TrainingBackendId, const QString&) {
+            if (ok && finishedRoleId == selectedRole()) {
+                refresh();
+            }
+        });
+    QObject::connect(trainEnginePicker, &QComboBox::currentIndexChanged, &dialog, [&] {
+        trainingBackend = static_cast<TrainingBackendId>(trainEnginePicker->currentData().toInt());
+        saveTrainingBackend(settings, trainingBackend);
+        update();
+    });
+    QObject::connect(gsvInstallBtn, &QPushButton::clicked, &dialog, [&] {
+        showGptSovitsManager(dialog, settings);
+        gsvTrainCfg = loadGptSovitsTrainingConfig(settings);
+        update();
+    });
+    QObject::connect(trainConfigBtn, &QPushButton::clicked, &dialog, [&] {
+        QDialog cfgDlg(&dialog);
+        cfgDlg.setWindowTitle(QStringLiteral("GPT-SoVITS v2Pro / v2ProPlus 训练设置"));
+        cfgDlg.setMinimumWidth(480);
+        auto* form = new QFormLayout(&cfgDlg);
+        auto* rootRow = new QHBoxLayout;
+        auto* rootEdit = new QLineEdit(gsvTrainCfg.rootDir, &cfgDlg);
+        rootEdit->setPlaceholderText(QStringLiteral("留空仅导出标准语料包；填写本机 GPT-SoVITS 根目录可自动预处理"));
+        auto* browseBtn = new QPushButton(QStringLiteral("浏览…"), &cfgDlg);
+        QObject::connect(browseBtn, &QPushButton::clicked, &cfgDlg, [&] {
+            const QString dir = QFileDialog::getExistingDirectory(&cfgDlg, QStringLiteral("选择 GPT-SoVITS 安装目录"), rootEdit->text());
+            if (!dir.isEmpty()) rootEdit->setText(dir);
+        });
+        rootRow->addWidget(rootEdit, 1);
+        rootRow->addWidget(browseBtn);
+        form->addRow(QStringLiteral("GPT-SoVITS 目录"), rootRow);
+        auto* variantBox = new QComboBox(&cfgDlg);
+        variantBox->addItem(QStringLiteral("v2ProPlus（推荐 · 音质最佳）"), QStringLiteral("v2ProPlus"));
+        variantBox->addItem(QStringLiteral("v2Pro（轻量省显存）"), QStringLiteral("v2Pro"));
+        variantBox->setCurrentIndex(gsvTrainCfg.variant == QStringLiteral("v2Pro") ? 1 : 0);
+        form->addRow(QStringLiteral("模型版本"), variantBox);
+        auto* deviceBox = new QComboBox(&cfgDlg);
+        deviceBox->addItem(QStringLiteral("自动检测（Windows N 卡预处理 / Mac 仅导出）"), QStringLiteral("auto"));
+        deviceBox->addItem(QStringLiteral("强制 CPU（较慢）"), QStringLiteral("cpu"));
+        deviceBox->setCurrentIndex(gsvTrainCfg.device == QStringLiteral("cpu") ? 1 : 0);
+        form->addRow(QStringLiteral("运行设备"), deviceBox);
+        auto* gptSpin = new QSpinBox(&cfgDlg);
+        gptSpin->setRange(1, 50);
+        gptSpin->setValue(gsvTrainCfg.gptEpochs);
+        form->addRow(QStringLiteral("GPT 推荐轮数"), gptSpin);
+        auto* sovitsSpin = new QSpinBox(&cfgDlg);
+        sovitsSpin->setRange(1, 25);
+        sovitsSpin->setValue(gsvTrainCfg.sovitsEpochs);
+        form->addRow(QStringLiteral("SoVITS 推荐轮数"), sovitsSpin);
+        auto* note = new QLabel(QStringLiteral(
+            "提示：运行后会自动导出标准 .list 与 3–10 秒参考音，并自动绑定到「回复语音设置…」的 GPT-SoVITS 配置中。"), &cfgDlg);
+        note->setWordWrap(true);
+        note->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
+        form->addRow(note);
+        auto* btns = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &cfgDlg);
+        form->addRow(btns);
+        QObject::connect(btns, &QDialogButtonBox::rejected, &cfgDlg, &QDialog::reject);
+        QObject::connect(btns, &QDialogButtonBox::accepted, &cfgDlg, [&] {
+            gsvTrainCfg.rootDir = rootEdit->text().trimmed();
+            gsvTrainCfg.variant = variantBox->currentData().toString();
+            gsvTrainCfg.device = deviceBox->currentData().toString();
+            gsvTrainCfg.gptEpochs = gptSpin->value();
+            gsvTrainCfg.sovitsEpochs = sovitsSpin->value();
+            saveGptSovitsTrainingConfig(settings, gsvTrainCfg);
+            cfgDlg.accept();
+        });
+        cfgDlg.exec();
+    });
+    QObject::connect(&training, &VoiceTraining::transcriptionFinished, &dialog,
+        [&](bool ok, const QString& finishedRoleId, const QString& resultPath) {
+            if (!ok) {
+                showLog->setChecked(true);
+                update();
+                const QString tail = training.transcriptionOutput().trimmed().right(600);
+                if (!tail.contains(QStringLiteral("已取消自动识别"))) {
+                    QMessageBox::warning(&dialog, QStringLiteral("自动识别未完成"),
+                        tail.isEmpty() ? QStringLiteral("请查看下方任务日志了解失败原因。") : tail);
+                }
+                return;
+            }
+            QFile file(resultPath);
+            if (!file.open(QIODevice::ReadOnly)) {
+                update();
+                return;
+            }
+            const auto doc = QJsonDocument::fromJson(file.readAll()).object();
+            const auto results = doc.value(QStringLiteral("results")).toArray();
+            const auto failed = doc.value(QStringLiteral("failed")).toArray();
+            QString loadErr;
+            auto share = library.shareFor(finishedRoleId, loadErr);
+            if (!loadErr.isEmpty()) {
+                QMessageBox::warning(&dialog, QStringLiteral("无法写回识别结果"), loadErr);
+                return;
+            }
+            int updatedCount = 0;
+            int emptyCount = 0;
+            for (const auto& item : results) {
+                const auto obj = item.toObject();
+                const QString path = obj.value(QStringLiteral("path")).toString();
+                const QString text = obj.value(QStringLiteral("text")).toString().trimmed();
+                if (!share.files.contains(path)) {
+                    continue;
+                }
+                if (text.isEmpty()) {
+                    ++emptyCount;
+                    continue;
+                }
+                share.corpusTexts.insert(path, text.left(4000));
+                ++updatedCount;
+            }
+            const bool voiceUpdated = ensureRoleReferenceVoices(share);
+            if (updatedCount > 0 || voiceUpdated) {
+                QString saveErr;
+                if (!library.saveShare(finishedRoleId, share, saveErr)) {
+                    QMessageBox::warning(&dialog, QStringLiteral("无法保存识别台词"), saveErr);
+                    return;
+                }
+            }
+            refresh();
+            QMessageBox::information(&dialog, QStringLiteral("台词自动识别完成"),
+                QStringLiteral("已自动填入 %1 段台词%2%3。")
+                    .arg(updatedCount)
+                    .arg(emptyCount > 0 ? QStringLiteral("，%1 段未识别出人声（可能为纯音效/静音）").arg(emptyCount) : QString{})
+                    .arg(!failed.isEmpty() ? QStringLiteral("，%1 段识别失败（详见任务日志）").arg(failed.size()) : QString{}));
+        });
+
+    QObject::connect(enginePicker, &QComboBox::currentIndexChanged, &dialog, [&] {
+        asrConfig.engine = static_cast<AsrEngine>(enginePicker->currentData().toInt());
+        saveAsrConfig(settings, asrConfig);
+        update();
+    });
+    QObject::connect(onlyMissingCheck, &QCheckBox::toggled, &dialog, [&](bool checked) {
+        asrConfig.onlyMissing = checked;
+        saveAsrConfig(settings, asrConfig);
+        update();
+    });
+    QObject::connect(cloudConfigBtn, &QPushButton::clicked, &dialog, [&] {
+        configureCloudAsrDialog(dialog, settings, asrConfig);
+        update();
+    });
+    QObject::connect(autoTranscribeBtn, &QPushButton::clicked, &dialog, [&] {
+        const auto roleId = selectedRole();
+        if (training.transcribing() && training.transcriptionRoleId() == roleId) {
+            training.cancelTranscription();
+            return;
+        }
+        asrConfig.engine = static_cast<AsrEngine>(enginePicker->currentData().toInt());
+        asrConfig.onlyMissing = onlyMissingCheck->isChecked();
+        saveAsrConfig(settings, asrConfig);
+
+        QString apiUrl;
+        QString apiKey;
+        if (asrConfig.engine == AsrEngine::CloudApi) {
+            QString credErr;
+            if (!resolveCloudAsrCredentials(settings, asrConfig, apiUrl, apiKey, credErr)) {
+                QMessageBox::information(&dialog, QStringLiteral("需要配置云端转写 API"), credErr);
+                if (!configureCloudAsrDialog(dialog, settings, asrConfig)) {
+                    return;
+                }
+                if (!resolveCloudAsrCredentials(settings, asrConfig, apiUrl, apiKey, credErr)) {
+                    QMessageBox::warning(&dialog, QStringLiteral("无法启动云端识别"), credErr);
+                    return;
+                }
+            }
+        }
+        QString failure;
+        if (training.startTranscription(roleId, asrConfig, apiUrl, apiKey, failure)) {
+            showLog->setChecked(true);
+        } else {
+            QMessageBox::warning(&dialog, QStringLiteral("无法启动自动识别"), failure);
+        }
+    });
+
     QObject::connect(randomSpeech, &QPushButton::clicked, &dialog, [&] {
         editRandomSpeech(dialog, library, selectedRole());
     });
@@ -442,7 +1112,9 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     });
     QObject::connect(start, &QPushButton::clicked, &dialog, [&] {
         QString failure;
-        if (training.start(selectedRole(), failure)) {
+        trainingBackend = static_cast<TrainingBackendId>(trainEnginePicker->currentData().toInt());
+        saveTrainingBackend(settings, trainingBackend);
+        if (training.start(selectedRole(), trainingBackend, gsvTrainCfg, failure)) {
             showLog->setChecked(true);
         } else {
             QMessageBox::warning(&dialog, QStringLiteral("无法训练"), failure);
@@ -484,13 +1156,16 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     QObject::connect(importJapanese, &QAction::triggered, &dialog, [&] {
         importFrom(QStringLiteral("ja"), QStringLiteral("选择日文 WAV 文件夹"));
     });
+    QObject::connect(importEnglish, &QAction::triggered, &dialog, [&] {
+        importFrom(QStringLiteral("en"), QStringLiteral("选择英文 WAV 文件夹"));
+    });
     QObject::connect(importDataset, &QAction::triggered, &dialog, [&] {
-        importFrom({}, QStringLiteral("选择含中日文 JSONL 的语料目录"));
+        importFrom({}, QStringLiteral("选择含中/日/英文 JSONL 的语料目录"));
     });
     QObject::connect(recordings, &QTreeWidget::itemDoubleClicked, &dialog, [&](QTreeWidgetItem* item) {
         const auto roleId = selectedRole();
         const auto key = item->data(0, Qt::UserRole).toString();
-        if (key.isEmpty() || (training.running() && training.roleId() == roleId)) {
+        if (key.isEmpty() || training.running() || training.transcribing()) {
             return;
         }
         QString failure;
@@ -510,12 +1185,22 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
         } else {
             share.corpusTexts.insert(key, text);
         }
+        ensureRoleReferenceVoices(share);
         if (library.saveShare(roleId, share, failure)) {
             refresh();
+            if (onRoleChanged) {
+                onRoleChanged();
+            }
         } else {
             QMessageBox::warning(&dialog, QStringLiteral("无法保存台词"), failure);
         }
     });
     refresh();
-    dialog.exec();
+    QEventLoop loop;
+    QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
+    dialog.show();
+    dialog.raise();
+    dialog.activateWindow();
+    loop.exec();
 }

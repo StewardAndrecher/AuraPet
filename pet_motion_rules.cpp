@@ -83,8 +83,50 @@ double softLimit(double speed, double negativeRoom, double positiveRoom)
 }
 }
 
+RhythmProfile applyBehaviorTuning(EffectiveRhythm rhythm, const BehaviorTuning& tuning)
+{
+    RhythmProfile p = rhythmProfile(rhythm);
+    const double recScale = qBound(0.2, tuning.activityRecoveryRate, 3.0);
+    const double conScale = qBound(0.2, tuning.activityConsumptionRate, 3.0);
+    const double speedScale = qBound(0.4, tuning.moveSpeedScale, 2.0);
+    const double freqScale = qBound(0.3, tuning.moveFrequencyScale, 2.5);
+    const double rangeScale = qBound(0.4, tuning.exploreRangeScale, 2.0);
+
+    p.recovery *= recScale;
+    p.consumption *= conScale;
+    p.speedScale *= speedScale;
+    p.idleMin = qMax(0.4, p.idleMin / freqScale);
+    p.idleMax = qMax(p.idleMin + 0.4, p.idleMax / freqScale);
+    p.restMin = qMax(0.8, p.restMin / freqScale);
+    p.restMax = qMax(p.restMin + 0.6, p.restMax / freqScale);
+    p.maxStillSeconds = qMax(4.0, p.maxStillSeconds / freqScale);
+    p.moveWeightBias += std::log(freqScale) * 0.45;
+    p.exploreMinDist *= rangeScale;
+    p.exploreMaxDist = qMax(p.exploreMinDist + 20.0, p.exploreMaxDist * rangeScale);
+    p.allowFollow = p.allowFollow && tuning.allowCursorFollow;
+    p.allowFlee = p.allowFlee && tuning.allowCursorFlee;
+
+    if (rhythm == EffectiveRhythm::Focus || !tuning.proactiveSpeechEnabled) {
+        p.proactiveMinSec = 0;
+        p.proactiveMaxSec = 0;
+    } else if (rhythm == EffectiveRhythm::Play) {
+        const int minM = qBound(1, tuning.playSpeechMinMin, 30);
+        const int maxM = qBound(minM, tuning.playSpeechMaxMin, 60);
+        p.proactiveMinSec = minM * 60;
+        p.proactiveMaxSec = maxM * 60;
+    } else {
+        const int minM = qBound(1, tuning.dailySpeechMinMin, 60);
+        const int maxM = qBound(minM, tuning.dailySpeechMaxMin, 120);
+        p.proactiveMinSec = minM * 60;
+        p.proactiveMaxSec = maxM * 60;
+    }
+    p.proactiveMinActivity = qBound(0.0, tuning.speechMinActivity, 80.0);
+    return p;
+}
+
 PetMotionRules::PetMotionRules(QRandomGenerator& random) : random_(random)
 {
+    profile_ = applyBehaviorTuning(rhythm_, tuning_);
 }
 
 double PetMotionRules::range(double low, double high)
@@ -123,18 +165,25 @@ void PetMotionRules::interacted(bool dragged)
     }
 }
 
-void PetMotionRules::setDestination(QPointF position, QPointF destination)
+void PetMotionRules::setDestination(QPointF position, QPointF destination, double speedScale, bool allowOffscreen)
 {
-    position_ = position;
+    const bool keepMomentum = destination_.has_value() && length(position - position_) <= 8.0;
+    if (!keepMomentum) {
+        position_ = position;
+        velocity_ = {};
+    }
     anchor_ = destination;
     hasAnchor_ = true;
-    velocity_ = {};
     destination_ = destination;
+    destinationSpeedScale_ = qBound(0.5, speedScale, 4.0);
+    destinationAllowOffscreen_ = allowOffscreen;
 }
 
 void PetMotionRules::cancelDestination()
 {
     destination_.reset();
+    destinationSpeedScale_ = 1.0;
+    destinationAllowOffscreen_ = false;
 }
 
 void PetMotionRules::recoverActivity(double seconds)
@@ -157,7 +206,7 @@ void PetMotionRules::setRhythm(EffectiveRhythm rhythm)
         return;
     }
     rhythm_ = rhythm;
-    profile_ = rhythmProfile(rhythm);
+    profile_ = applyBehaviorTuning(rhythm_, tuning_);
     if (profile_.anchorRadius > 0) {
         anchor_ = position_;
         hasAnchor_ = true;
@@ -166,6 +215,15 @@ void PetMotionRules::setRhythm(EffectiveRhythm rhythm)
             velocity_ = {};
             until_ = decideAt_ = now_ + range(profile_.idleMin * 0.5, profile_.idleMax * 0.6);
         }
+    }
+}
+
+void PetMotionRules::setTuning(const BehaviorTuning& tuning)
+{
+    tuning_ = tuning;
+    profile_ = applyBehaviorTuning(rhythm_, tuning_);
+    if (resting(state_) && until_ > now_ + profile_.idleMax) {
+        until_ = now_ + range(profile_.idleMin, profile_.idleMax);
     }
 }
 
@@ -324,7 +382,7 @@ void PetMotionRules::decide(const MotionSpace& space)
         enter(MotionState::Idle, space);
         return;
     }
-    if (activity_ < 22 || (resting(state_) && now_ >= restAt_)) {
+    if (activity_ < qBound(10.0, tuning_.restThreshold, 50.0) || (resting(state_) && now_ >= restAt_)) {
         enter(MotionState::Rest, space);
         return;
     }
@@ -366,8 +424,8 @@ void PetMotionRules::decide(const MotionSpace& space)
 QPointF PetMotionRules::desiredVelocity(const MotionSpace& space)
 {
     const double scale = movementScale(space);
-    // Activity naturally modulates briskness (0.78x at low energy -> 1.12x at full energy)
-    const double energyFactor = 0.78 + 0.34 * (activity_ / 100.0);
+    // Activity naturally modulates briskness (0.68x at low energy -> 1.10x at full energy)
+    const double energyFactor = 0.68 + 0.42 * (activity_ / 100.0);
     const double pace = scale * profile_.speedScale * energyFactor;
     switch (state_) {
     case MotionState::Wander: {
@@ -410,14 +468,15 @@ QPointF PetMotionRules::desiredVelocity(const MotionSpace& space)
     }
 }
 
-void PetMotionRules::steer(QPointF desired, double acceleration, double dt)
+void PetMotionRules::steer(QPointF desired, double acceleration, double dt, double customSmoothing)
 {
-    velocity_ += limit((desired - velocity_) * (1 - std::exp(-dt / smoothing)), acceleration * dt);
+    const double tau = qMax(0.05, customSmoothing);
+    velocity_ += limit((desired - velocity_) * (1 - std::exp(-dt / tau)), acceleration * dt);
 }
 
 void PetMotionRules::advanceToDestination(const MotionSpace& space, double dt)
 {
-    const auto target = inBounds(*destination_, space.bounds);
+    const auto target = destinationAllowOffscreen_ ? *destination_ : inBounds(*destination_, space.bounds);
     const auto offset = target - position_;
     const double distance = length(offset);
     if (distance <= 1) {
@@ -428,14 +487,15 @@ void PetMotionRules::advanceToDestination(const MotionSpace& space, double dt)
     }
 
     const double activity = activity_ / 100;
-    const double speed = (105 + 150 * activity) * movementScale(space);
-    const double acceleration = 310 + 290 * activity;
+    const double scale = destinationSpeedScale_;
+    const double speed = (112 + 160 * activity) * movementScale(space) * scale;
+    const double acceleration = (250 + 230 * activity) * qBound(0.85, 0.72 + 0.34 * scale, 1.55);
     const auto direction = offset / distance;
-    // Allow for steering lag as well as braking distance.
+    // Softer steering inertia so mid-flight turns curve organically instead of snapping.
     const double deceleration = acceleration * .62;
-    const double steeringLag = deceleration * .30;
+    const double steeringLag = deceleration * .34;
     const double brakingSpeed = std::sqrt(steeringLag * steeringLag + 2 * deceleration * distance) - steeringLag;
-    steer(direction * qMin(speed, brakingSpeed), acceleration, dt);
+    steer(direction * qMin(speed, brakingSpeed), acceleration, dt, 0.36);
     adjustActivity(-dt * profile_.consumption);
 
     const auto step = velocity_ * dt;
@@ -444,7 +504,7 @@ void PetMotionRules::advanceToDestination(const MotionSpace& space, double dt)
         velocity_ = {};
         cancelDestination();
     } else {
-        position_ = inBounds(position_ + step, space.bounds);
+        position_ = destinationAllowOffscreen_ ? (position_ + step) : inBounds(position_ + step, space.bounds);
     }
 }
 
@@ -455,11 +515,14 @@ void PetMotionRules::advance(double seconds, const MotionSpace& space)
         return;
     }
     now_ += dt;
-    position_ = inBounds(position_, space.bounds);
     if (hasDestination()) {
+        if (!destinationAllowOffscreen_) {
+            position_ = inBounds(position_, space.bounds);
+        }
         advanceToDestination(space, dt);
         return;
     }
+    position_ = inBounds(position_, space.bounds);
     sampleCursor(space, dt);
     const bool still = resting(state_);
     adjustActivity(dt * (still ? profile_.recovery : -profile_.consumption));
@@ -469,7 +532,8 @@ void PetMotionRules::advance(double seconds, const MotionSpace& space)
     if (!still && clearance < 22) {
         enter(MotionState::Observe, space);
         velocity_ = {};
-    } else if (!still && (movingFor_ >= (rhythm_ == EffectiveRhythm::Focus ? 4.2 : 7.3) || activity_ < 14)) {
+    } else if (!still && (movingFor_ >= (rhythm_ == EffectiveRhythm::Focus ? 4.2 : 7.3)
+                          || activity_ < qMax(8.0, tuning_.restThreshold * 0.55))) {
         enter(MotionState::Observe, space);
     } else if ((!still && now_ >= until_)
         || ((state_ == MotionState::Explore || state_ == MotionState::EdgePlay || state_ == MotionState::Flee)

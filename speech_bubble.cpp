@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <vector>
 
 namespace {
@@ -16,6 +17,8 @@ constexpr int horizontalInset = 31;
 constexpr int topInset = 22;
 constexpr int bottomInset = 22;
 constexpr int minWidth = 142;
+constexpr int thinkingCapsuleWidth = 84;
+constexpr int thinkingCapsuleHeight = 56;
 constexpr int gap = 8;
 
 QPoint positionIn(const QRect& area, QSize size, QPoint preferred)
@@ -74,12 +77,24 @@ SpeechBubble::SpeechBubble(QWidget* pet)
         scrollOffset_ = value.toReal();
         update();
     });
+    thinkingTimer_.setInterval(33);
+    connect(&thinkingTimer_, &QTimer::timeout, this, [this] {
+        thinkingPhase_ += 0.16;
+        if (thinkingPhase_ > 6.283185307179586) {
+            thinkingPhase_ -= 6.283185307179586;
+        }
+        update();
+    });
 }
 
 SpeechBubble::~SpeechBubble() = default;
 
 void SpeechBubble::beginReply()
 {
+    thinking_ = false;
+    thinkingCue_.clear();
+    thinkingTimer_.stop();
+    thinkingPhase_ = 0;
     setMessage({});
     scrollAnimation_.stop();
     scrollOffset_ = scrollTarget_ = 0;
@@ -87,8 +102,42 @@ void SpeechBubble::beginReply()
     side_ = Side::Above;
 }
 
+void SpeechBubble::setThinking(bool active, const QString& cueText)
+{
+    const QString trimmedCue = cueText.trimmed();
+    if (thinking_ == active && thinkingCue_ == trimmedCue) {
+        return;
+    }
+    thinking_ = active;
+    thinkingCue_ = active ? trimmedCue : QString{};
+    if (active) {
+        message_.clear();
+        paragraphs_.clear();
+        displayed_ = nullptr;
+        scrollAnimation_.stop();
+        scrollOffset_ = scrollTarget_ = 0;
+        preferredWidth_ = preferredHeight_ = 0;
+        setAccessibleDescription(thinkingCue_.isEmpty() ? QStringLiteral("桌宠正在思考") : thinkingCue_);
+        if (!thinkingTimer_.isActive()) {
+            thinkingPhase_ = 0;
+            thinkingTimer_.start();
+        }
+    } else {
+        thinkingTimer_.stop();
+        thinkingPhase_ = 0;
+    }
+    update();
+}
+
 void SpeechBubble::setMessage(const QString& text)
 {
+    if (thinking_ && !text.isEmpty()) {
+        thinking_ = false;
+        thinkingCue_.clear();
+        thinkingTimer_.stop();
+        thinkingPhase_ = 0;
+        preferredWidth_ = preferredHeight_ = 0;
+    }
     if (message_ == text) {
         return;
     }
@@ -121,6 +170,9 @@ void SpeechBubble::scrollTo(qreal offset)
 
 int SpeechBubble::visibleLines() const
 {
+    if (thinking_) {
+        return 1;
+    }
     if (!displayed_) {
         return 0;
     }
@@ -140,19 +192,44 @@ void SpeechBubble::place(const QRect& workArea, const QRect& pet, const QRect& o
     const int capWidth = qMax(1, qMin(420, qRound(area.width() * .45)));
     const int capHeight = qMax(1, qMin(260, qRound(area.height() * .35)));
     const QFontMetricsF metrics(font());
-    int width = qMin(capWidth, qMax(minWidth, preferredWidth_));
-    for (const auto& paragraph : paragraphs_) {
-        if (width == capWidth) {
-            break;
+
+    int width = 0;
+    int height = 0;
+    int minRegionW = minWidth;
+    int minRegionH = topInset + bottomInset + qCeil(metrics.height());
+
+    if (thinking_) {
+        if (thinkingCue_.isEmpty()) {
+            width = thinkingCapsuleWidth;
+            height = thinkingCapsuleHeight;
+            minRegionW = thinkingCapsuleWidth;
+            minRegionH = thinkingCapsuleHeight;
+        } else {
+            QFont cueFont = font();
+            cueFont.setPointSizeF(qMax(10.0, cueFont.pointSizeF() - 0.5));
+            const QFontMetricsF cueMetrics(cueFont);
+            const int dotsSpace = 28;
+            width = qMin(capWidth, qMax(128, qCeil(cueMetrics.horizontalAdvance(thinkingCue_)) + dotsSpace + 2 * 24));
+            height = qMax(thinkingCapsuleHeight, topInset + qCeil(cueMetrics.height()) + bottomInset - 4);
+            minRegionW = qMin(minWidth, width);
+            minRegionH = height;
         }
-        width = qMax(width, qMin(capWidth, qCeil(metrics.horizontalAdvance(paragraph)) + 2 * horizontalInset + 2));
+        displayed_ = nullptr;
+    } else {
+        width = qMin(capWidth, qMax(minWidth, preferredWidth_));
+        for (const auto& paragraph : paragraphs_) {
+            if (width == capWidth) {
+                break;
+            }
+            width = qMax(width, qMin(capWidth, qCeil(metrics.horizontalAdvance(paragraph)) + 2 * horizontalInset + 2));
+        }
+        preferredWidth_ = width;
+        const auto textWidth = [](int w) { return qMax(1, w - 2 * horizontalInset); };
+        preview_->layout(paragraphs_, font(), textWidth(width));
+        const int naturalHeight = topInset + preview_->textHeight + bottomInset;
+        height = qMin(capHeight, qMax(preferredHeight_, naturalHeight));
+        preferredHeight_ = height;
     }
-    preferredWidth_ = width;
-    const auto textWidth = [](int w) { return qMax(1, w - 2 * horizontalInset); };
-    preview_->layout(paragraphs_, font(), textWidth(width));
-    const int naturalHeight = topInset + preview_->textHeight + bottomInset;
-    const int height = qMin(capHeight, qMax(preferredHeight_, naturalHeight));
-    preferredHeight_ = height;
 
     struct Region { Side side; QRect room; };
     const std::array regions{
@@ -164,7 +241,7 @@ void SpeechBubble::place(const QRect& workArea, const QRect& pet, const QRect& o
     const Region* choice = nullptr;
     double bestCoverage = -1;
     for (const auto& region : regions) {
-        if (region.room.width() < minWidth || region.room.height() < topInset + bottomInset + qCeil(metrics.height())) {
+        if (region.room.width() < minRegionW || region.room.height() < minRegionH) {
             continue;
         }
         const double coverage = qMin(width, region.room.width()) * qMin(height, region.room.height());
@@ -173,17 +250,19 @@ void SpeechBubble::place(const QRect& workArea, const QRect& pet, const QRect& o
             bestCoverage = coverage;
         }
     }
-    // A pet that uses almost the entire screen may leave no usable region beside it.
     const QRect room = choice ? choice->room : area;
     side_ = choice ? choice->side : Side::Above;
     const QSize size(qMin(width, room.width()), qMin(height, room.height()));
-    displayed_ = preview_.get();
-    if (size.width() != width) {
-        narrowPreview_->layout(paragraphs_, font(), textWidth(size.width()));
-        displayed_ = narrowPreview_.get();
+    if (!thinking_) {
+        const auto textWidth = [](int w) { return qMax(1, w - 2 * horizontalInset); };
+        displayed_ = preview_.get();
+        if (size.width() != width) {
+            narrowPreview_->layout(paragraphs_, font(), textWidth(size.width()));
+            displayed_ = narrowPreview_.get();
+        }
+        const int viewportHeight = qMax(0, size.height() - topInset - bottomInset);
+        scrollTo(qMax(0, displayed_->textHeight - viewportHeight));
     }
-    const int viewportHeight = qMax(0, size.height() - topInset - bottomInset);
-    scrollTo(qMax(0, displayed_->textHeight - viewportHeight));
     QPoint position(pet.center().x() - size.width() / 2, pet.center().y() - size.height() / 2);
     switch (side_) {
     case Side::Above: position.setY(room.bottom() + 1 - size.height()); break;
@@ -210,20 +289,27 @@ void SpeechBubble::paintEvent(QPaintEvent*)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setRenderHint(QPainter::TextAntialiasing);
-    const QRectF body = QRectF(rect()).adjusted(14, 12, -14, -13);
+    const bool compactCapsule = thinking_ && thinkingCue_.isEmpty();
+    const QRectF body = compactCapsule
+        ? QRectF(rect()).adjusted(12, 10, -12, -14)
+        : QRectF(rect()).adjusted(14, 12, -14, -13);
     if (body.isEmpty()) {
         return;
     }
     QPainterPath cloud;
-    cloud.addRoundedRect(body, 18, 18);
-    const auto addLobe = [&](qreal center, qreal radius, qreal top) {
-        QPainterPath lobe;
-        lobe.addEllipse(QRectF(width() * center - radius, top, radius * 2, 23));
-        cloud = cloud.united(lobe);
-    };
-    addLobe(.22, 18, 5);
-    addLobe(.48, 22, 2);
-    addLobe(.75, 17, 6);
+    if (compactCapsule) {
+        cloud.addRoundedRect(body, body.height() / 2.0, body.height() / 2.0);
+    } else {
+        cloud.addRoundedRect(body, 18, 18);
+        const auto addLobe = [&](qreal center, qreal radius, qreal top) {
+            QPainterPath lobe;
+            lobe.addEllipse(QRectF(width() * center - radius, top, radius * 2, 23));
+            cloud = cloud.united(lobe);
+        };
+        addLobe(.22, 18, 5);
+        addLobe(.48, 22, 2);
+        addLobe(.75, 17, 6);
+    }
     painter.setPen(QPen(QColor(214, 216, 223), 1));
     painter.setBrush(Qt::white);
     painter.drawPath(cloud);
@@ -242,6 +328,46 @@ void SpeechBubble::paintEvent(QPaintEvent*)
     }
     painter.drawEllipse(root + outward * 4.5, 4.4, 4.4);
     painter.drawEllipse(root + outward * 10, 2.2, 2.2);
+
+    if (thinking_) {
+        painter.setPen(Qt::NoPen);
+        if (thinkingCue_.isEmpty()) {
+            const qreal cy = body.center().y();
+            const qreal cx = body.center().x();
+            for (int i = 0; i < 3; ++i) {
+                const double wave = std::sin(thinkingPhase_ - i * 0.95);
+                const qreal dy = -2.4 * wave;
+                const qreal radius = 2.6 + 0.45 * wave;
+                QColor dotColor(102, 108, 122);
+                dotColor.setAlpha(qBound(110, qRound(175 + 65 * wave), 245));
+                painter.setBrush(dotColor);
+                painter.drawEllipse(QPointF(cx + (i - 1) * 11.5, cy + dy), radius, radius);
+            }
+        } else {
+            QFont cueFont = font();
+            cueFont.setPointSizeF(qMax(10.0, cueFont.pointSizeF() - 0.5));
+            painter.setFont(cueFont);
+            const QFontMetricsF fm(cueFont);
+            const qreal textW = fm.horizontalAdvance(thinkingCue_);
+            const qreal dotsW = 24.0;
+            const qreal totalW = textW + 6.0 + dotsW;
+            const qreal startX = body.center().x() - totalW / 2.0;
+            painter.setPen(QColor(108, 114, 128));
+            painter.drawText(QRectF(startX, body.top(), textW + 4.0, body.height()),
+                             Qt::AlignVCenter | Qt::AlignLeft, thinkingCue_);
+            painter.setPen(Qt::NoPen);
+            const qreal dotStartX = startX + textW + 9.0;
+            const qreal cy = body.center().y() + 1.0;
+            for (int i = 0; i < 3; ++i) {
+                const double wave = std::sin(thinkingPhase_ - i * 0.95);
+                QColor dotColor(118, 124, 138);
+                dotColor.setAlpha(qBound(100, qRound(165 + 70 * wave), 235));
+                painter.setBrush(dotColor);
+                painter.drawEllipse(QPointF(dotStartX + i * 7.5, cy - 1.6 * wave), 1.9, 1.9);
+            }
+        }
+        return;
+    }
 
     if (!displayed_) {
         return;
