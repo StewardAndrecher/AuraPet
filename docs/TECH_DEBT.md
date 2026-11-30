@@ -13,7 +13,7 @@
 
 | 编号 | 模块 / 文件 | 现状与风险 | 计划治理方向 | 优先级 |
 | --- | --- | --- | --- | :---: |
-| TD-01 | `desktop_pet_manager.cpp` (~200 KB) | 单文件承载多宠生命周期、右键菜单 UI、编队算法、跨屏调度、提醒轮询，改动影响面大 | 拆分为 `pet_formation_controller`（编队与软球重排）、`pet_context_menu`（右键仪表盘）、`pet_instance`（单宠状态机）与 `desktop_pet_manager`（协调器） | P1 |
+| TD-01 | `desktop_pet_manager.cpp` (已从 5100 行降至 687 行) | **已完成拆分**：已独立拆出 `pet_instance`、`pet_menu_theme`、`pet_formation_controller`、`pet_focus_chat_controller`、`pet_import_queue_controller`、`pet_menu_controller`、`pet_lifecycle_controller` 七个模块，`DesktopPetManager` 收口为薄协调门面 | 后续迭代中可进一步把 `PetInstance` 的右键菜单构筑抽离并补充管理器级集成测试 | 已完成 |
 | TD-02 | `voice_training.cpp` & `role_library_dialog.cpp` | 部分 UI 与异步任务编排耦合在对话框内部 | 抽出独立 Service/Controller 层，补充接口契约测试 | P2 |
 | TD-03 | `translations/aurapet_en.ts` | 部分新增中文菜单与设置文案尚未补齐英文翻译条目 | 定期运行 `lupdate` 补齐 `aurapet_en.ts` 并在 CI 检查未翻译项 | P2 |
 | TD-04 | 诊断面板 UI | 黄金三指标与最近 JSONL 日志已落地底层，但偏好设置中尚无「诊断与导出日志」可视化入口 | 在偏好设置新增诊断页，展示 Chat/TTS 延迟分位、错误率与一键打开日志目录 | P2 |

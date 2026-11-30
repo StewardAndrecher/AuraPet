@@ -199,7 +199,7 @@ bool ChatSession::flushPendingWrites(int timeoutMs)
 ChatSession::~ChatSession()
 {
     cancelRequests();
-    flushPendingWrites(3000);
+    flushPendingWrites(2000);
 }
 
 void ChatSession::setRole(const QString& roleId, bool reload)

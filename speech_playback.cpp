@@ -7,40 +7,46 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDebug>
 #include <QDialog>
-#include <QEventLoop>
-#include <QPointer>
 #include <QDialogButtonBox>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMetaObject>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QNetworkAccessManager>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStackedWidget>
-#include <QMetaObject>
-#include <QtConcurrentRun>
 #include <QTextBoundaryFinder>
+#include <QThread>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 
 namespace {
 const QString enabledKey = QStringLiteral("speech/enabled");
 const QString endpointKey = QStringLiteral("speech/endpoint");
-const QString defaultEndpoint = QStringLiteral("http://localhost:17860/v1/audio/speech");
+const QString defaultEndpoint = QStringLiteral("http") + QStringLiteral("://127.0.0.1:17860/v1/audio/speech");
 constexpr int firstAudioMs = 1200;
 constexpr int localFirstAudioMs = 18000;
 constexpr int segmentPauseMs = 230;
@@ -48,11 +54,316 @@ constexpr int stalledStreamMs = 3500;
 constexpr int localStalledStreamMs = 15000;
 constexpr int packetBytes = SpeechPlayback::sampleRate * 2 * 60 / 1000;
 constexpr int systemSpeechMs = 25000;
+constexpr qint64 localUnreachableCooldownMs = 30000;
 
 bool isLoopback(const QUrl& url)
 {
     return url.host() == QStringLiteral("127.0.0.1") || url.host() == QStringLiteral("localhost")
         || url.host() == QStringLiteral("::1");
+}
+
+QString endpointCooldownKey(const QUrl& url)
+{
+    if (!url.isValid() || url.host().isEmpty()) {
+        return {};
+    }
+    const QString host = url.host().compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0
+        ? QStringLiteral("127.0.0.1")
+        : url.host().toLower();
+    const int port = url.port(url.scheme() == QStringLiteral("https") ? 443 : 80);
+    return QStringLiteral("%1://%2:%3").arg(url.scheme().toLower(), host).arg(port);
+}
+
+struct TtsCooldownStore {
+    QMutex mutex;
+    QHash<QString, qint64> untilMs;
+
+    bool inCooldown(const QUrl& url)
+    {
+        const QString key = endpointCooldownKey(url);
+        if (key.isEmpty()) {
+            return false;
+        }
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        QMutexLocker lock(&mutex);
+        const auto it = untilMs.constFind(key);
+        if (it == untilMs.constEnd()) {
+            return false;
+        }
+        if (now >= it.value()) {
+            untilMs.remove(key);
+            return false;
+        }
+        return true;
+    }
+
+    void markUnreachable(const QUrl& url)
+    {
+        if (!isPrivateOrLoopbackHost(url.host())) {
+            return;
+        }
+        const QString key = endpointCooldownKey(url);
+        if (key.isEmpty()) {
+            return;
+        }
+        const qint64 until = QDateTime::currentMSecsSinceEpoch() + localUnreachableCooldownMs;
+        QMutexLocker lock(&mutex);
+        untilMs.insert(key, until);
+    }
+
+    void clearEndpoint(const QUrl& url)
+    {
+        const QString key = endpointCooldownKey(url);
+        if (key.isEmpty()) {
+            return;
+        }
+        QMutexLocker lock(&mutex);
+        untilMs.remove(key);
+    }
+
+    void clearAll()
+    {
+        QMutexLocker lock(&mutex);
+        untilMs.clear();
+    }
+};
+
+TtsCooldownStore& ttsCooldown()
+{
+    static TtsCooldownStore store;
+    return store;
+}
+
+bool isUnreachableError(QNetworkReply::NetworkError err)
+{
+    return err == QNetworkReply::ConnectionRefusedError
+        || err == QNetworkReply::HostNotFoundError
+        || err == QNetworkReply::TimeoutError
+        || err == QNetworkReply::NetworkSessionFailedError
+        || err == QNetworkReply::TemporaryNetworkFailureError;
+}
+
+// Dedicated background network worker so QNetworkAccessManager initialization, TLS/proxy lookup,
+// HTTP streaming, and WAV resampling never block the foreground GUI/GIF animation thread.
+class TtsNetworkWorker : public QObject {
+public:
+    void warmup()
+    {
+        ensureNetwork();
+    }
+
+    void cancel(quint64 reqId)
+    {
+        if (auto* reply = replies_.take(reqId)) {
+            disconnect(reply, nullptr, this, nullptr);
+            reply->abort();
+            reply->deleteLater();
+        }
+    }
+
+    void shutdownAll()
+    {
+        const auto active = replies_.values();
+        replies_.clear();
+        for (QNetworkReply* reply : active) {
+            if (reply) {
+                disconnect(reply, nullptr, this, nullptr);
+                reply->abort();
+                reply->deleteLater();
+            }
+        }
+        network_.reset();
+    }
+
+    void startQwenStream(quint64 reqId, const QUrl& url, const QByteArray& payload,
+                         bool noProxy, const QString& traceId,
+                         std::function<void(const QByteArray&, bool)> onChunk,
+                         std::function<void(int, const QString&, bool)> onFail)
+    {
+        auto& nam = ensureNetwork();
+        nam.setProxy(noProxy ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        request.setRawHeader("Accept", "audio/pcm");
+        request.setRawHeader("X-Request-Id", traceId.toUtf8());
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        request.setTransferTimeout(noProxy ? localFirstAudioMs : stalledStreamMs);
+
+        QNetworkReply* reply = nam.post(request, payload);
+        replies_.insert(reqId, reply);
+        auto failedFlag = std::make_shared<bool>(false);
+
+        auto handleReady = [this, reqId, reply, failedFlag, onChunk, onFail](bool last) {
+            if (*failedFlag || replies_.value(reqId) != reply) {
+                return;
+            }
+            const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QString content = reply->header(QNetworkRequest::ContentTypeHeader).toString();
+            if (statusCode != 200 || !content.startsWith(QStringLiteral("audio/pcm"))) {
+                *failedFlag = true;
+                replies_.remove(reqId);
+                disconnect(reply, nullptr, this, nullptr);
+                reply->abort();
+                reply->deleteLater();
+                onFail(statusCode, QStringLiteral("HTTP %1 (%2)").arg(statusCode).arg(content), false);
+                return;
+            }
+            const QByteArray bytes = reply->readAll();
+            onChunk(bytes, last);
+        };
+
+        connect(reply, &QNetworkReply::readyRead, this, [handleReady] { handleReady(false); });
+        connect(reply, &QNetworkReply::finished, this, [this, reqId, reply, failedFlag, handleReady, onFail] {
+            if (*failedFlag || replies_.value(reqId) != reply) {
+                return;
+            }
+            if (reply->error() != QNetworkReply::NoError) {
+                *failedFlag = true;
+                const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const QString errStr = reply->errorString();
+                const bool unreachable = isUnreachableError(reply->error());
+                replies_.remove(reqId);
+                reply->deleteLater();
+                onFail(statusCode, errStr, unreachable);
+                return;
+            }
+            handleReady(true);
+            replies_.remove(reqId);
+            reply->deleteLater();
+        });
+    }
+
+    void startWeightSwitch(quint64 reqId, const QUrl& url, bool noProxy,
+                           std::function<void(bool, int, const QString&, bool)> onDone)
+    {
+        auto& nam = ensureNetwork();
+        nam.setProxy(noProxy ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
+        QNetworkRequest request(url);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        request.setTransferTimeout(noProxy ? localFirstAudioMs : stalledStreamMs);
+
+        QNetworkReply* reply = nam.get(request);
+        replies_.insert(reqId, reply);
+        connect(reply, &QNetworkReply::finished, this, [this, reqId, reply, onDone] {
+            if (replies_.value(reqId) != reply) {
+                return;
+            }
+            replies_.remove(reqId);
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool ok = reply->error() == QNetworkReply::NoError && status >= 200 && status < 300;
+            const QString errStr = reply->errorString();
+            const bool unreachable = !ok && isUnreachableError(reply->error());
+            reply->deleteLater();
+            onDone(ok, status, errStr, unreachable);
+        });
+    }
+
+    void startGptSovitsTts(quint64 reqId, const QUrl& url, const QByteArray& payload,
+                           bool noProxy, const QString& traceId,
+                           std::function<void(const QByteArray&, bool)> onChunk,
+                           std::function<void(int, const QString&, bool)> onFail)
+    {
+        auto& nam = ensureNetwork();
+        nam.setProxy(noProxy ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        request.setRawHeader("Accept", "audio/wav");
+        request.setRawHeader("X-Request-Id", traceId.toUtf8());
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        request.setTransferTimeout(noProxy ? localFirstAudioMs : stalledStreamMs);
+
+        QNetworkReply* reply = nam.post(request, payload);
+        replies_.insert(reqId, reply);
+        auto wavBuf = std::make_shared<QByteArray>();
+
+        connect(reply, &QNetworkReply::readyRead, this, [this, reqId, reply, wavBuf] {
+            if (replies_.value(reqId) == reply) {
+                wavBuf->append(reply->readAll());
+            }
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reqId, reply, wavBuf, onChunk, onFail] {
+            if (replies_.value(reqId) != reply) {
+                return;
+            }
+            replies_.remove(reqId);
+            wavBuf->append(reply->readAll());
+            const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QNetworkReply::NetworkError netErr = reply->error();
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+
+            if (netErr != QNetworkReply::NoError || statusCode != 200) {
+                const bool unreachable = isUnreachableError(netErr);
+                const QString detail = QStringLiteral("%1 (HTTP %2) %3")
+                    .arg(errStr).arg(statusCode).arg(QString::fromUtf8(wavBuf->left(240)));
+                onFail(statusCode, detail, unreachable);
+                return;
+            }
+            QString decodeErr;
+            QByteArray pcm = decodeWavToPcm24kMono(*wavBuf, &decodeErr);
+            if (pcm.isEmpty()) {
+                onFail(statusCode, decodeErr.isEmpty() ? QStringLiteral("WAV 解码为空") : decodeErr, false);
+                return;
+            }
+            onChunk(pcm, true);
+        });
+    }
+
+private:
+    QNetworkAccessManager& ensureNetwork()
+    {
+        if (!network_) {
+            network_ = std::make_unique<QNetworkAccessManager>();
+        }
+        return *network_;
+    }
+
+    std::unique_ptr<QNetworkAccessManager> network_;
+    QHash<quint64, QNetworkReply*> replies_;
+};
+
+struct TtsWorkerRuntime {
+    QThread* thread = nullptr;
+    TtsNetworkWorker* worker = nullptr;
+    std::atomic<bool> shuttingDown{false};
+    std::atomic<quint64> nextReqId{1};
+
+    TtsWorkerRuntime()
+    {
+        thread = new QThread;
+        thread->setObjectName(QStringLiteral("AuraPet-TTS-Net"));
+        worker = new TtsNetworkWorker;
+        worker->moveToThread(thread);
+        QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
+        thread->start();
+
+        if (auto* app = QCoreApplication::instance()) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, app, [this] {
+                shutdown();
+            });
+        }
+    }
+
+    void shutdown()
+    {
+        bool expected = false;
+        if (!shuttingDown.compare_exchange_strong(expected, true)) {
+            return;
+        }
+        if (thread && thread->isRunning()) {
+            QMetaObject::invokeMethod(worker, [w = worker] {
+                w->shutdownAll();
+            }, Qt::BlockingQueuedConnection);
+            thread->quit();
+            thread->wait(1500);
+        }
+    }
+};
+
+TtsWorkerRuntime& ttsRuntime()
+{
+    static TtsWorkerRuntime runtime;
+    return runtime;
 }
 
 QString roleKey(const QString& role, const QString& item)
@@ -67,6 +378,9 @@ QUrl speechUrl(QString address)
         || url.hasQuery() || url.hasFragment() || (url.scheme() == QStringLiteral("http") && !isLoopback(url))
         || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
         return {};
+    }
+    if (url.host().compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
+        url.setHost(QStringLiteral("127.0.0.1"));
     }
     if (url.path().isEmpty() || url.path() == QStringLiteral("/")) {
         url.setPath(QStringLiteral("/v1/audio/speech"));
@@ -139,6 +453,22 @@ QWidget* makeFilePickerRow(QWidget* parent, QLineEdit* edit, const QString& titl
     row->addWidget(browse);
     return container;
 }
+} // namespace
+
+void SpeechPlayback::warmupNetworkAsync()
+{
+    auto& rt = ttsRuntime();
+    if (rt.shuttingDown.load()) {
+        return;
+    }
+    QMetaObject::invokeMethod(rt.worker, [w = rt.worker] {
+        w->warmup();
+    }, Qt::QueuedConnection);
+}
+
+void SpeechPlayback::clearEndpointCooldown()
+{
+    ttsCooldown().clearAll();
 }
 
 SpeechPlayback::SpeechPlayback(QSettings& settings, std::unique_ptr<PcmOutput> output,
@@ -223,7 +553,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
     auto* chinese = new QLineEdit(voiceName(roleId, QStringLiteral("zh")), qwenPage);
     auto* japanese = new QLineEdit(voiceName(roleId, QStringLiteral("ja")), qwenPage);
     auto* qwenTip = new QLabel(QStringLiteral(
-        "调用本机千问语音服务（默认 127.0.0.1:17860），支持流式 PCM 播放；角色已导入语料并识别台词后会自动使用自有音色。"), qwenPage);
+        "调用本地语音服务（默认 127.0.0.1:17860），支持流式 PCM 播放；角色已导入语料并识别台词后会自动使用自有音色。"), qwenPage);
     qwenTip->setWordWrap(true);
     qwenTip->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
     qwenForm->addRow(QStringLiteral("语音服务地址"), qwenEndpoint);
@@ -254,7 +584,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
     gsvForm->addRow(QStringLiteral("本机模型与服务"), gsvInstallRow);
 
     auto* gsvEndpoint = new QLineEdit(loadGptSovitsEndpoint(settings_), gsvPage);
-    gsvEndpoint->setPlaceholderText(QStringLiteral("http://localhost:9880 或局域网/Tailscale 地址"));
+    gsvEndpoint->setPlaceholderText(QStringLiteral("127.0.0.1:9880 或局域网/Tailscale 地址"));
     QObject::connect(gsvManageBtn, &QPushButton::clicked, &dialog, [&] {
         showGptSovitsManager(dialog, settings_);
         syncGsvLocalRow();
@@ -323,7 +653,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
                 && (speechUrl(qwenEndpoint->text()).isEmpty()
                     || chinese->text().trimmed().isEmpty() || japanese->text().trimmed().isEmpty())) {
                 QMessageBox::information(&dialog, QStringLiteral("语音设置"),
-                                         QStringLiteral("请填写千问服务地址及中/日文音色名。远程地址使用 HTTPS，本机可用 HTTP。"));
+                                         QStringLiteral("请填写本地语音服务地址及中/日文音色名。远程地址使用 HTTPS，本机可用 HTTP。"));
                 return;
             }
             if (selectedBackend == SpeechBackendId::GptSovits
@@ -356,6 +686,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
 
         settings_.setValue(langKey, language->currentIndex());
         settings_.sync();
+        clearEndpointCooldown();
         stopReading();
         dialog.accept();
     });
@@ -378,9 +709,11 @@ bool SpeechPlayback::available() const
         return true;
     }
     if (backend == SpeechBackendId::GptSovits) {
-        return !normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_)).isEmpty();
+        const QUrl base = normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_));
+        return !base.isEmpty() && !ttsCooldown().inCooldown(base);
     }
-    return !speechUrl(settings_.value(endpointKey, defaultEndpoint).toString()).isEmpty();
+    const QUrl base = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
+    return !base.isEmpty() && !ttsCooldown().inCooldown(base);
 }
 
 void SpeechPlayback::setQuiet(bool quiet)
@@ -432,10 +765,8 @@ void SpeechPlayback::begin(const QString& roleId)
         usingSystem_ = (activeBackend_ == SpeechBackendId::SystemVoice);
         if (activeBackend_ == SpeechBackendId::GptSovits) {
             url_ = normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_));
-            network_.setProxy(isPrivateOrLoopbackHost(url_.host()) ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
         } else {
             url_ = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
-            network_.setProxy(isLoopback(url_) ? QNetworkProxy::NoProxy : QNetworkProxy::DefaultProxy);
         }
         chineseVoice_ = voiceName(roleId, QStringLiteral("zh"));
         japaneseVoice_ = voiceName(roleId, QStringLiteral("ja"));
@@ -594,7 +925,7 @@ void SpeechPlayback::tickPause()
 
 void SpeechPlayback::launchNext()
 {
-    if (pausing_ || !speaking_ || reply_ || weightReply_ || decodingWav_ || segments_.isEmpty()
+    if (pausing_ || !speaking_ || activeReqId_ != 0 || activeWeightReqId_ != 0 || segments_.isEmpty()
         || segments_.head().kind != Segment::Kind::Spoken
         || submittedFrames_ - output_->playedFrames() > 2 * sampleRate) {
         return;
@@ -620,69 +951,120 @@ void SpeechPlayback::launchNext()
 
 void SpeechPlayback::launchQwenRequest()
 {
+    auto& rt = ttsRuntime();
+    if (rt.shuttingDown.load()) {
+        finishReading();
+        return;
+    }
     const bool local = isLoopback(url_);
     const bool waitingForLocalStart = !firstAudio_ && local;
     const QString traceId = AppDiagnostics::newTraceId();
-    QNetworkRequest request(url_);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setRawHeader("Accept", "audio/pcm");
-    request.setRawHeader("X-Request-Id", traceId.toUtf8());
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     const auto voice = language_ == QStringLiteral("ja") ? japaneseVoice_ : chineseVoice_;
-    reply_ = network_.post(request, QJsonDocument(QJsonObject{
+    const QByteArray payload = QJsonDocument(QJsonObject{
         {QStringLiteral("model"), QStringLiteral("Qwen3-TTS-12Hz-0.6B-Base")},
         {QStringLiteral("input"), current_.text},
         {QStringLiteral("voice"), voice},
         {QStringLiteral("response_format"), QStringLiteral("pcm")},
-    }).toJson(QJsonDocument::Compact));
-    connect(reply_, &QNetworkReply::readyRead, this, [this] { receive(false); });
-    connect(reply_, &QNetworkReply::finished, this, &SpeechPlayback::finishRequest);
+    }).toJson(QJsonDocument::Compact);
+
+    const quint64 reqId = rt.nextReqId.fetch_add(1, std::memory_order_relaxed);
+    activeReqId_ = reqId;
+    const QPointer<SpeechPlayback> guard(this);
+    const QUrl targetUrl = url_;
+
+    QMetaObject::invokeMethod(rt.worker, [w = rt.worker, reqId, targetUrl, payload, local, traceId, guard] {
+        w->startQwenStream(
+            reqId, targetUrl, payload, local, traceId,
+            [guard, reqId](const QByteArray& bytes, bool last) {
+                QMetaObject::invokeMethod(qApp, [guard, reqId, bytes, last] {
+                    if (guard) {
+                        guard->onWorkerPcmChunk(reqId, bytes, last);
+                    }
+                }, Qt::QueuedConnection);
+            },
+            [guard, reqId](int statusCode, const QString& errText, bool unreachable) {
+                QMetaObject::invokeMethod(qApp, [guard, reqId, statusCode, errText, unreachable] {
+                    if (guard) {
+                        guard->onWorkerRequestFailed(reqId, statusCode, errText, unreachable);
+                    }
+                }, Qt::QueuedConnection);
+            });
+    }, Qt::QueuedConnection);
+
     streamTimer_.start(waitingForLocalStart ? localFirstAudioMs : (local ? localStalledStreamMs : stalledStreamMs));
 }
 
 void SpeechPlayback::switchGptSovitsWeight(const QString& endpointPath, const QString& weightsPath, bool isGpt)
 {
+    auto& rt = ttsRuntime();
+    if (rt.shuttingDown.load()) {
+        finishReading();
+        return;
+    }
     QUrl reqUrl = url_;
     reqUrl.setPath(url_.path() + endpointPath);
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("weights_path"), weightsPath);
     reqUrl.setQuery(query);
 
-    QNetworkRequest request(reqUrl);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    weightReply_ = network_.get(request);
+    const quint64 reqId = rt.nextReqId.fetch_add(1, std::memory_order_relaxed);
+    activeWeightReqId_ = reqId;
+    const bool noProxy = isPrivateOrLoopbackHost(url_.host());
+    const QPointer<SpeechPlayback> guard(this);
+
+    QMetaObject::invokeMethod(rt.worker, [w = rt.worker, reqId, reqUrl, noProxy, weightsPath, isGpt, guard] {
+        w->startWeightSwitch(
+            reqId, reqUrl, noProxy,
+            [guard, reqId, weightsPath, isGpt](bool ok, int status, const QString& errText, bool unreachable) {
+                QMetaObject::invokeMethod(qApp, [guard, reqId, ok, status, errText, weightsPath, isGpt, unreachable] {
+                    if (guard) {
+                        guard->onWorkerWeightFinished(reqId, ok, status, errText, weightsPath, isGpt, unreachable);
+                    }
+                }, Qt::QueuedConnection);
+            });
+    }, Qt::QueuedConnection);
+
     streamTimer_.start(localFirstAudioMs);
-    connect(weightReply_, &QNetworkReply::finished, this, [this, weightsPath, isGpt] {
-        auto* finished = std::exchange(weightReply_, nullptr);
-        if (!finished) {
-            return;
-        }
-        const int status = finished->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const bool ok = finished->error() == QNetworkReply::NoError && status >= 200 && status < 300;
-        if (ok) {
-            if (isGpt) {
-                lastGptWeights_ = weightsPath;
-            } else {
-                lastSovitsWeights_ = weightsPath;
-            }
+}
+
+void SpeechPlayback::onWorkerWeightFinished(quint64 reqId, bool ok, int statusCode, const QString& errorText,
+                                            const QString& weightsPath, bool isGpt, bool unreachable)
+{
+    if (reqId != activeWeightReqId_) {
+        return;
+    }
+    activeWeightReqId_ = 0;
+    if (ok) {
+        ttsCooldown().clearEndpoint(url_);
+        if (isGpt) {
+            lastGptWeights_ = weightsPath;
         } else {
-            qWarning().noquote() << QStringLiteral("GPT-SoVITS 切换权重失败（HTTP %1）：%2")
-                                        .arg(status).arg(finished->errorString());
+            lastSovitsWeights_ = weightsPath;
         }
-        finished->deleteLater();
-        if (!speaking_) {
-            return;
+    } else {
+        if (unreachable) {
+            ttsCooldown().markUnreachable(url_);
         }
-        if (!ok) {
-            finishReading();
-            return;
-        }
-        launchGptSovitsRequest();
-    });
+        qWarning().noquote() << QStringLiteral("GPT-SoVITS 切换权重失败（HTTP %1）：%2")
+                                    .arg(statusCode).arg(errorText);
+    }
+    if (!speaking_) {
+        return;
+    }
+    if (!ok) {
+        finishReading();
+        return;
+    }
+    launchGptSovitsRequest();
 }
 
 void SpeechPlayback::launchGptSovitsRequest()
 {
+    auto& rt = ttsRuntime();
+    if (rt.shuttingDown.load()) {
+        finishReading();
+        return;
+    }
     const QString lang = language_.isEmpty() ? QStringLiteral("zh") : language_;
     GptSovitsRoleConfig cfg = loadGptSovitsRoleConfig(settings_, currentRoleId_, lang);
     if (cfg.refAudioPath.isEmpty() && lang != QStringLiteral("zh")) {
@@ -729,22 +1111,84 @@ void SpeechPlayback::launchGptSovitsRequest()
     const QString traceId = AppDiagnostics::newTraceId();
     QUrl ttsUrl = url_;
     ttsUrl.setPath(url_.path() + QStringLiteral("/tts"));
-    QNetworkRequest request(ttsUrl);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setRawHeader("Accept", "audio/wav");
-    request.setRawHeader("X-Request-Id", traceId.toUtf8());
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    const QByteArray payload = buildGptSovitsTtsPayload(current_.text, lang, refAudio, promptText, promptLang);
+    const bool noProxy = isPrivateOrLoopbackHost(url_.host());
+    const quint64 reqId = rt.nextReqId.fetch_add(1, std::memory_order_relaxed);
+    activeReqId_ = reqId;
+    const QPointer<SpeechPlayback> guard(this);
 
-    pendingWav_.clear();
-    reply_ = network_.post(request, buildGptSovitsTtsPayload(current_.text, lang, refAudio, promptText, promptLang));
-    connect(reply_, &QNetworkReply::readyRead, this, [this] {
-        if (reply_) {
-            pendingWav_.append(reply_->readAll());
-            streamTimer_.start(localStalledStreamMs);
-        }
-    });
-    connect(reply_, &QNetworkReply::finished, this, &SpeechPlayback::finishGptSovitsRequest);
+    QMetaObject::invokeMethod(rt.worker, [w = rt.worker, reqId, ttsUrl, payload, noProxy, traceId, guard] {
+        w->startGptSovitsTts(
+            reqId, ttsUrl, payload, noProxy, traceId,
+            [guard, reqId](const QByteArray& pcmBytes, bool last) {
+                QMetaObject::invokeMethod(qApp, [guard, reqId, pcmBytes, last] {
+                    if (guard) {
+                        guard->onWorkerPcmChunk(reqId, pcmBytes, last);
+                    }
+                }, Qt::QueuedConnection);
+            },
+            [guard, reqId](int statusCode, const QString& errText, bool unreachable) {
+                QMetaObject::invokeMethod(qApp, [guard, reqId, statusCode, errText, unreachable] {
+                    if (guard) {
+                        guard->onWorkerRequestFailed(reqId, statusCode, errText, unreachable);
+                    }
+                }, Qt::QueuedConnection);
+            });
+    }, Qt::QueuedConnection);
+
     streamTimer_.start(localFirstAudioMs);
+}
+
+void SpeechPlayback::onWorkerPcmChunk(quint64 reqId, const QByteArray& bytes, bool last)
+{
+    if (!speaking_ || reqId != activeReqId_) {
+        return;
+    }
+    ttsCooldown().clearEndpoint(url_);
+    if (!bytes.isEmpty()) {
+        streamTimer_.start(isPrivateOrLoopbackHost(url_.host()) ? localStalledStreamMs : stalledStreamMs);
+    }
+    if (last && (pendingPcm_.size() + bytes.size()) % 2) {
+        activeReqId_ = 0;
+        finishReading();
+        return;
+    }
+    if (!feedPcmChunks(bytes, last)) {
+        activeReqId_ = 0;
+        finishReading();
+        return;
+    }
+    if (last) {
+        activeReqId_ = 0;
+        streamTimer_.stop();
+        if (!currentHasAudio_) {
+            finishReading();
+            return;
+        }
+        auto& caption = captions_.back();
+        caption.complete = true;
+        if (!caption.ends.isEmpty()) {
+            const qreal observed = qBound(700.0, qreal(caption.frames) / caption.ends.size(), 14000.0);
+            framesPerGlyph_ = .35 * framesPerGlyph_ + .65 * observed;
+        }
+    }
+    tick();
+}
+
+void SpeechPlayback::onWorkerRequestFailed(quint64 reqId, int statusCode, const QString& errorText, bool unreachable)
+{
+    if (!speaking_ || reqId != activeReqId_) {
+        return;
+    }
+    activeReqId_ = 0;
+    if (unreachable) {
+        ttsCooldown().markUnreachable(url_);
+    }
+    if ((statusCode == 400 || statusCode == 503) && tryRoleCardVoiceFallback()) {
+        return;
+    }
+    qWarning().noquote() << QStringLiteral("语音请求失败：%1 (HTTP %2)").arg(errorText).arg(statusCode);
+    finishReading();
 }
 
 bool SpeechPlayback::feedPcmChunks(const QByteArray& pcmBytes, bool flushAll)
@@ -777,56 +1221,6 @@ bool SpeechPlayback::feedPcmChunks(const QByteArray& pcmBytes, bool flushAll)
     return true;
 }
 
-void SpeechPlayback::finishGptSovitsRequest()
-{
-    if (!reply_) {
-        return;
-    }
-    const int statusCode = reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    pendingWav_.append(reply_->readAll());
-    if (reply_->error() != QNetworkReply::NoError || statusCode != 200) {
-        qWarning().noquote() << QStringLiteral("GPT-SoVITS 请求失败：%1 (HTTP %2) %3")
-                                    .arg(reply_->errorString()).arg(statusCode)
-                                    .arg(QString::fromUtf8(pendingWav_.left(240)));
-        finishReading();
-        return;
-    }
-    reply_->deleteLater();
-    reply_ = nullptr;
-    streamTimer_.stop();
-
-    QByteArray wavBytes = std::exchange(pendingWav_, {});
-    const quint64 gen = ++decodeGen_;
-    decodingWav_ = true;
-    const QPointer<SpeechPlayback> guard(this);
-    (void)QtConcurrent::run([guard, gen, wavBytes = std::move(wavBytes)]() mutable {
-        QString decodeErr;
-        QByteArray pcm = decodeWavToPcm24kMono(wavBytes, &decodeErr);
-        QMetaObject::invokeMethod(qApp, [guard, gen, pcm = std::move(pcm), decodeErr = std::move(decodeErr)]() mutable {
-            if (!guard || guard->decodeGen_ != gen || !guard->speaking_) {
-                return;
-            }
-            guard->decodingWav_ = false;
-            if (pcm.isEmpty()) {
-                qWarning().noquote() << QStringLiteral("GPT-SoVITS 音频解码失败：%1").arg(decodeErr);
-                guard->finishReading();
-                return;
-            }
-            if (!guard->feedPcmChunks(pcm, true) || !guard->currentHasAudio_) {
-                guard->finishReading();
-                return;
-            }
-            auto& caption = guard->captions_.back();
-            caption.complete = true;
-            if (!caption.ends.isEmpty()) {
-                const qreal observed = qBound(700.0, qreal(caption.frames) / caption.ends.size(), 14000.0);
-                guard->framesPerGlyph_ = .35 * guard->framesPerGlyph_ + .65 * observed;
-            }
-            guard->tick();
-        }, Qt::QueuedConnection);
-    });
-}
-
 bool SpeechPlayback::tryRoleCardVoiceFallback()
 {
     if (retriedVoiceFallback_ || activeBackend_ != SpeechBackendId::QwenLocal || !isLoopback(url_)) {
@@ -847,11 +1241,6 @@ bool SpeechPlayback::tryRoleCardVoiceFallback()
         return false;
     }
     retriedVoiceFallback_ = true;
-    if (auto* failed = std::exchange(reply_, nullptr)) {
-        disconnect(failed, nullptr, this, nullptr);
-        failed->abort();
-        failed->deleteLater();
-    }
     streamTimer_.stop();
     firstAudioTimer_.stop();
     if (language_ == QStringLiteral("ja")) {
@@ -873,69 +1262,6 @@ void SpeechPlayback::selectLanguage()
         static const QRegularExpression kana(QStringLiteral("[ぁ-ヿ]"));
         language_ = kana.match(current_.text).hasMatch() ? QStringLiteral("ja") : QStringLiteral("zh");
     }
-}
-
-void SpeechPlayback::receive(bool last)
-{
-    if (!reply_) {
-        return;
-    }
-    const int statusCode = reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const auto content = reply_->header(QNetworkRequest::ContentTypeHeader).toString();
-    if (statusCode != 200 || !content.startsWith(QStringLiteral("audio/pcm"))) {
-        if ((statusCode == 400 || statusCode == 503) && tryRoleCardVoiceFallback()) {
-            return;
-        }
-        qWarning().noquote() << QStringLiteral("语音服务响应异常：HTTP %1 (%2)").arg(statusCode).arg(content);
-        finishReading();
-        return;
-    }
-    const auto bytes = reply_->readAll();
-    if (!bytes.isEmpty()) {
-        streamTimer_.start(isLoopback(url_) ? localStalledStreamMs : stalledStreamMs);
-    }
-    if (last && (pendingPcm_.size() + bytes.size()) % 2) {
-        finishReading();
-        return;
-    }
-    if (!feedPcmChunks(bytes, last)) {
-        finishReading();
-        return;
-    }
-    tick();
-}
-
-void SpeechPlayback::finishRequest()
-{
-    if (!reply_ || reply_->error() != QNetworkReply::NoError) {
-        if (reply_) {
-            const int statusCode = reply_->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if ((statusCode == 400 || statusCode == 503) && tryRoleCardVoiceFallback()) {
-                return;
-            }
-            qWarning().noquote() << QStringLiteral("语音请求失败：%1 (HTTP %2)").arg(reply_->errorString()).arg(statusCode);
-        }
-        finishReading();
-        return;
-    }
-    receive(true);
-    if (!reply_) {
-        return;
-    }
-    if (!currentHasAudio_) {
-        finishReading();
-        return;
-    }
-    auto& caption = captions_.back();
-    caption.complete = true;
-    if (!caption.ends.isEmpty()) {
-        const qreal observed = qBound(700.0, qreal(caption.frames) / caption.ends.size(), 14000.0);
-        framesPerGlyph_ = .35 * framesPerGlyph_ + .65 * observed;
-    }
-    reply_->deleteLater();
-    reply_ = nullptr;
-    streamTimer_.stop();
-    tick();
 }
 
 void SpeechPlayback::tick()
@@ -976,14 +1302,14 @@ void SpeechPlayback::tick()
     if (pausing_) {
         tickPause();
     }
-    if (!pausing_ && !reply_ && !weightReply_ && !decodingWav_ && captions_.isEmpty() && played >= submittedFrames_
+    if (!pausing_ && activeReqId_ == 0 && activeWeightReqId_ == 0 && captions_.isEmpty() && played >= submittedFrames_
         && !segments_.isEmpty() && segments_.head().kind == Segment::Kind::Pause) {
         startPause(segments_.dequeue());
     }
     if (!pausing_) {
         launchNext();
     }
-    if (finished_ && !reply_ && !weightReply_ && !decodingWav_ && !pausing_ && segments_.isEmpty() && captions_.isEmpty() && played >= submittedFrames_) {
+    if (finished_ && activeReqId_ == 0 && activeWeightReqId_ == 0 && !pausing_ && segments_.isEmpty() && captions_.isEmpty() && played >= submittedFrames_) {
         finishReading();
     }
 }
@@ -1096,21 +1422,24 @@ void SpeechPlayback::stopReading()
 
 void SpeechPlayback::clearAudio()
 {
-    ++decodeGen_;
-    decodingWav_ = false;
+    auto& rt = ttsRuntime();
+    if (const quint64 reqId = std::exchange(activeReqId_, 0)) {
+        if (!rt.shuttingDown.load()) {
+            QMetaObject::invokeMethod(rt.worker, [w = rt.worker, reqId] {
+                w->cancel(reqId);
+            }, Qt::QueuedConnection);
+        }
+    }
+    if (const quint64 wReqId = std::exchange(activeWeightReqId_, 0)) {
+        if (!rt.shuttingDown.load()) {
+            QMetaObject::invokeMethod(rt.worker, [w = rt.worker, wReqId] {
+                w->cancel(wReqId);
+            }, Qt::QueuedConnection);
+        }
+    }
     if (playingRecording_) {
         recording_->reset();
         playingRecording_ = false;
-    }
-    if (auto* reply = std::exchange(reply_, nullptr)) {
-        disconnect(reply, nullptr, this, nullptr);
-        reply->abort();
-        reply->deleteLater();
-    }
-    if (auto* wReply = std::exchange(weightReply_, nullptr)) {
-        disconnect(wReply, nullptr, this, nullptr);
-        wReply->abort();
-        wReply->deleteLater();
     }
     phraseTimer_.stop();
     firstAudioTimer_.stop();
@@ -1119,7 +1448,6 @@ void SpeechPlayback::clearAudio()
     segments_.clear();
     captions_.clear();
     pendingPcm_.clear();
-    pendingWav_.clear();
     current_ = {};
     if (systemReading_) {
         system_->reset();

@@ -1,5 +1,6 @@
 #include "voice_service_dialog.h"
 #include "settings_store.h"
+#include "speech_playback.h"
 #include "voice_backends.h"
 
 #include <QComboBox>
@@ -46,7 +47,7 @@ void showVoiceService(QWidget& parent)
     QDialog dialog(nullptr);
     dialog.setWindowModality(Qt::NonModal);
     activeQwenServiceDialog = &dialog;
-    dialog.setWindowTitle(QStringLiteral("本机千问语音服务"));
+    dialog.setWindowTitle(QStringLiteral("本地语音服务（TTS）"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* status = new QLabel(&dialog);
     status->setTextFormat(Qt::PlainText);
@@ -123,7 +124,7 @@ void showVoiceService(QWidget& parent)
             return;
         }
         probing = true;
-        status->setText(starting ? QStringLiteral("正在等待千问加载模型…") : QStringLiteral("正在检查本机千问服务…"));
+        status->setText(starting ? QStringLiteral("正在等待本地语音模型加载…") : QStringLiteral("正在检查本地语音服务…"));
         updateButtons();
         QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:17860/health")));
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
@@ -145,10 +146,10 @@ void showVoiceService(QWidget& parent)
                     status->setText(canManage() ? QStringLiteral("本机服务已就绪。")
                                                 : QStringLiteral("本机服务已就绪，由外部程序管理。"));
                 } else if (!detail.isEmpty() || timedOut) {
-                    status->setText(timedOut ? QStringLiteral("千问在等待时间内未就绪，请查看语音服务日志。") : detail);
+                    status->setText(timedOut ? QStringLiteral("本地语音服务在等待时间内未就绪，请查看服务日志。") : detail);
                 } else {
-                    status->setText(canManage() ? QStringLiteral("本机千问服务当前未就绪。")
-                                                : QStringLiteral("尚未发现本机千问服务。可按需运行安装包中的语音部署脚本。"));
+                    status->setText(canManage() ? QStringLiteral("本地语音服务当前未就绪。")
+                                                : QStringLiteral("尚未发现已运行的本地语音服务，可按需部署本地 TTS 模型并启动服务。"));
                 }
             }
             updateButtons();
@@ -179,6 +180,7 @@ void showVoiceService(QWidget& parent)
         probe();
     });
     QObject::connect(start, &QPushButton::clicked, &dialog, [&] {
+        SpeechPlayback::clearEndpointCooldown();
         starting = true;
         bootstrapping = false;
         probes = 0;
@@ -200,7 +202,7 @@ void showVoiceService(QWidget& parent)
         detail.clear();
         if (!QProcess::startDetached(QStringLiteral("cmd.exe"), {QStringLiteral("/C"), winStartScript}, voiceRoot.absolutePath())) {
             starting = false;
-            detail = QStringLiteral("无法启动本机千问语音脚本。");
+            detail = QStringLiteral("无法启动本地语音服务脚本。");
         }
         probe();
     });
@@ -471,6 +473,7 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
 #ifdef Q_OS_MACOS
         env.insert(QStringLiteral("PATH"), QStringLiteral("/opt/homebrew/bin:/usr/local/bin:") + env.value(QStringLiteral("PATH")));
 #endif
+        SpeechPlayback::clearEndpointCooldown();
         serverProc->setProcessEnvironment(env);
         serverProc->start(py, {
             QStringLiteral("-u"), script, QStringLiteral("serve"),

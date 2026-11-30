@@ -7,6 +7,7 @@
 #include "role_library.h"
 #include "role_package.h"
 #include "settings_store.h"
+#include "speech_playback.h"
 #include "voice_training.h"
 
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
@@ -329,6 +330,9 @@ int main(int argc, char* argv[])
             }
         });
     }
+    QTimer::singleShot(300, &manager, [] {
+        SpeechPlayback::warmupNetworkAsync();
+    });
     QTimer::singleShot(3500, &manager, [] {
         AppUpdater::checkForUpdates(nullptr, true);
     });

@@ -4,7 +4,7 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.txt" AURAPET_VERSION_RAW)
 string(STRIP "${AURAPET_VERSION_RAW}" AURAPET_PROJECT_VERSION)
 
 if(CMAKE_HOST_APPLE)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version")
 endif()
 
 project(AuraPet VERSION ${AURAPET_PROJECT_VERSION} LANGUAGES CXX)
@@ -42,6 +42,20 @@ qt_add_executable(gif_pet
     desktop_application.h
     desktop_pet_manager.cpp
     desktop_pet_manager.h
+    pet_instance.cpp
+    pet_instance.h
+    pet_menu_theme.cpp
+    pet_menu_theme.h
+    pet_formation_controller.cpp
+    pet_formation_controller.h
+    pet_focus_chat_controller.cpp
+    pet_focus_chat_controller.h
+    pet_import_queue_controller.cpp
+    pet_import_queue_controller.h
+    pet_menu_controller.cpp
+    pet_menu_controller.h
+    pet_lifecycle_controller.cpp
+    pet_lifecycle_controller.h
     settings_store.cpp
     settings_store.h
     role_activation.cpp

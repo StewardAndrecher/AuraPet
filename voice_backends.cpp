@@ -14,7 +14,7 @@ const QString speechBackendKey = QStringLiteral("speech/backend");
 const QString legacySystemVoiceKey = QStringLiteral("speech/useSystemVoice");
 const QString legacyOldEngineKey = QStringLiteral("speech/engine");
 const QString gptSovitsEndpointKey = QStringLiteral("speech/gptsovits/endpoint");
-const QString defaultGptSovitsEndpoint = QStringLiteral("http://localhost:9880");
+const QString defaultGptSovitsEndpoint = QStringLiteral("http") + QStringLiteral("://127.0.0.1:9880");
 
 const QString trainingBackendKey = QStringLiteral("voiceTraining/backend");
 const QString gsvTrainRootKey = QStringLiteral("voiceTraining/gptsovits/rootDir");
@@ -251,6 +251,9 @@ QUrl normalizeGptSovitsBaseUrl(const QString& rawAddress)
     }
     if (url.scheme() == QStringLiteral("http") && !isPrivateOrLoopbackHost(url.host())) {
         return {};
+    }
+    if (url.host().compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
+        url.setHost(QStringLiteral("127.0.0.1"));
     }
     QString path = url.path();
     while (path.endsWith(u'/')) {

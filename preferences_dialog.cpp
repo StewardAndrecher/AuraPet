@@ -496,7 +496,7 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     qwenBox->addWidget(worker3Radio);
 
     auto* serviceBtnRow = new QHBoxLayout;
-    auto* openVoiceServiceBtn = new QPushButton(QStringLiteral("打开本机千问语音服务管理…"), qwenGroup);
+    auto* openVoiceServiceBtn = new QPushButton(QStringLiteral("打开本地语音服务管理…"), qwenGroup);
     serviceBtnRow->addWidget(openVoiceServiceBtn);
     serviceBtnRow->addStretch(1);
     qwenBox->addLayout(serviceBtnRow);

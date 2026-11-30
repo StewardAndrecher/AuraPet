@@ -5,7 +5,6 @@
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QMap>
-#include <QNetworkAccessManager>
 #include <QObject>
 #include <QQueue>
 #include <QString>
@@ -57,6 +56,9 @@ class SpeechPlayback : public QObject {
 public:
     static constexpr int sampleRate = 24000;
 
+    static void warmupNetworkAsync();
+    static void clearEndpointCooldown();
+
     explicit SpeechPlayback(QSettings& settings, std::unique_ptr<PcmOutput> output = makePcmOutput(),
                             std::unique_ptr<SystemSpeechOutput> system = makeSystemSpeechOutput(),
                             std::unique_ptr<RecordingOutput> recording = makeRecordingOutput());
@@ -104,9 +106,10 @@ private:
     void switchGptSovitsWeight(const QString& endpointPath, const QString& weightsPath, bool isGpt);
     void startPause(Segment&& seg);
     void tickPause();
-    void receive(bool last);
-    void finishRequest();
-    void finishGptSovitsRequest();
+    void onWorkerPcmChunk(quint64 reqId, const QByteArray& bytes, bool last);
+    void onWorkerRequestFailed(quint64 reqId, int statusCode, const QString& errorText, bool unreachable);
+    void onWorkerWeightFinished(quint64 reqId, bool ok, int statusCode, const QString& errorText,
+                                const QString& weightsPath, bool isGpt, bool unreachable);
     bool feedPcmChunks(const QByteArray& pcmBytes, bool flushAll);
     bool tryRoleCardVoiceFallback();
     void tick();
@@ -124,9 +127,8 @@ private:
     std::unique_ptr<PcmOutput> output_;
     std::unique_ptr<SystemSpeechOutput> system_;
     std::unique_ptr<RecordingOutput> recording_;
-    QNetworkAccessManager network_;
-    QNetworkReply* reply_ = nullptr;
-    QNetworkReply* weightReply_ = nullptr;
+    quint64 activeReqId_ = 0;
+    quint64 activeWeightReqId_ = 0;
     QTimer phraseTimer_;
     QTimer firstAudioTimer_;
     QTimer streamTimer_;
@@ -150,7 +152,6 @@ private:
     QString language_;
     QString text_;
     QByteArray pendingPcm_;
-    QByteArray pendingWav_;
     qint64 submittedFrames_ = 0;
     qint64 lastPlayedFrames_ = 0;
     qreal framesPerGlyph_ = 0;
@@ -167,6 +168,4 @@ private:
     bool systemReading_ = false;
     bool pausing_ = false;
     bool retriedVoiceFallback_ = false;
-    bool decodingWav_ = false;
-    quint64 decodeGen_ = 0;
 };

@@ -9,35 +9,47 @@
 @interface GifPetSpeechDelegate : NSObject <AVSpeechSynthesizerDelegate>
 @property(nonatomic, strong) AVSpeechUtterance* utterance;
 @property(nonatomic) NSRange spokenRange;
+@property(nonatomic) std::shared_ptr<std::atomic<bool>> activeFlag;
+@property(nonatomic) std::shared_ptr<std::atomic<uint64_t>> generation;
+@property(nonatomic) uint64_t expectedGeneration;
+@property(nonatomic) std::shared_ptr<std::atomic<qint64>> rangeStart;
+@property(nonatomic) std::shared_ptr<std::atomic<qint64>> rangeLength;
 @end
 
 @implementation GifPetSpeechDelegate
 - (void)clearUtterance:(AVSpeechUtterance*)utterance
 {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.utterance == utterance) {
-            self.utterance = nil;
-        }
-    });
+    (void)utterance;
+    if (self.generation && self.generation->load(std::memory_order_acquire) == self.expectedGeneration
+        && self.activeFlag) {
+        self.activeFlag->store(false, std::memory_order_release);
+    }
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer*)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance*)utterance
 {
+    (void)synthesizer;
     [self clearUtterance:utterance];
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer*)synthesizer willSpeakRangeOfSpeechString:(NSRange)characterRange
                 utterance:(AVSpeechUtterance*)utterance
 {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.utterance == utterance) {
-            self.spokenRange = characterRange;
+    (void)synthesizer;
+    (void)utterance;
+    if (self.generation && self.generation->load(std::memory_order_acquire) == self.expectedGeneration) {
+        if (self.rangeStart) {
+            self.rangeStart->store(static_cast<qint64>(characterRange.location), std::memory_order_release);
         }
-    });
+        if (self.rangeLength) {
+            self.rangeLength->store(static_cast<qint64>(characterRange.length), std::memory_order_release);
+        }
+    }
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer*)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance*)utterance
 {
+    (void)synthesizer;
     [self clearUtterance:utterance];
 }
 @end
@@ -296,53 +308,121 @@ private:
 
 class MacSystemSpeech : public SystemSpeechOutput {
 public:
+    MacSystemSpeech()
+        : queue_(dispatch_queue_create("com.aurapet.sysvoice", DISPATCH_QUEUE_SERIAL))
+    {
+    }
+
     bool speak(const QString& text, const QString& language) override
     {
-        NSString* locale = language == QStringLiteral("ja") ? @"ja-JP" : @"zh-CN";
-        auto* voice = [AVSpeechSynthesisVoice voiceWithLanguage:locale];
-        if (!voice) {
+        if (text.isEmpty()) {
             return false;
         }
-        if (!synthesizer_) {
-            synthesizer_ = [[AVSpeechSynthesizer alloc] init];
-            delegate_ = [[GifPetSpeechDelegate alloc] init];
-            synthesizer_.delegate = delegate_;
-        }
-        auto* utterance = [AVSpeechUtterance speechUtteranceWithString:text.toNSString()];
-        utterance.voice = voice;
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate;
-        delegate_.spokenRange = NSMakeRange(NSNotFound, 0);
-        delegate_.utterance = utterance;
-        [synthesizer_ speakUtterance:utterance];
+        const uint64_t gen = generation_->fetch_add(1, std::memory_order_acq_rel) + 1;
+        active_->store(true, std::memory_order_release);
+        rangeStart_->store(-1, std::memory_order_release);
+        rangeLength_->store(0, std::memory_order_release);
+
+        NSString* nsText = text.toNSString();
+        NSString* locale = language == QStringLiteral("ja") ? @"ja-JP" : @"zh-CN";
+        const auto activePtr = active_;
+        const auto genPtr = generation_;
+        const auto startPtr = rangeStart_;
+        const auto lenPtr = rangeLength_;
+        dispatch_async(queue_, ^{
+            if (genPtr->load(std::memory_order_acquire) != gen) {
+                return;
+            }
+            auto* voice = [AVSpeechSynthesisVoice voiceWithLanguage:locale];
+            if (!voice) {
+                if (genPtr->load(std::memory_order_acquire) == gen) {
+                    activePtr->store(false, std::memory_order_release);
+                }
+                return;
+            }
+            if (!synthesizer_) {
+                synthesizer_ = [[AVSpeechSynthesizer alloc] init];
+                delegate_ = [[GifPetSpeechDelegate alloc] init];
+                synthesizer_.delegate = delegate_;
+            }
+            if (genPtr->load(std::memory_order_acquire) != gen) {
+                return;
+            }
+            [synthesizer_ stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+            auto* utterance = [AVSpeechUtterance speechUtteranceWithString:nsText];
+            utterance.voice = voice;
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate;
+            delegate_.spokenRange = NSMakeRange(NSNotFound, 0);
+            delegate_.utterance = utterance;
+            delegate_.activeFlag = activePtr;
+            delegate_.generation = genPtr;
+            delegate_.expectedGeneration = gen;
+            delegate_.rangeStart = startPtr;
+            delegate_.rangeLength = lenPtr;
+            [synthesizer_ speakUtterance:utterance];
+        });
         return true;
     }
 
-    bool active() const override { return delegate_.utterance != nil; }
+    bool active() const override
+    {
+        return active_->load(std::memory_order_acquire);
+    }
 
     std::optional<Range> spokenRange() const override
     {
-        const auto range = delegate_.spokenRange;
-        if (!active() || range.location == NSNotFound || range.length == 0) {
+        if (!active()) {
             return std::nullopt;
         }
-        return Range{static_cast<qsizetype>(range.location), static_cast<qsizetype>(range.length)};
+        const qint64 start = rangeStart_->load(std::memory_order_acquire);
+        const qint64 length = rangeLength_->load(std::memory_order_acquire);
+        if (start < 0 || length <= 0) {
+            return std::nullopt;
+        }
+        return Range{static_cast<qsizetype>(start), static_cast<qsizetype>(length)};
     }
 
     void reset() override
     {
-        delegate_.utterance = nil;
-        [synthesizer_ stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        generation_->fetch_add(1, std::memory_order_acq_rel);
+        active_->store(false, std::memory_order_release);
+        rangeStart_->store(-1, std::memory_order_release);
+        rangeLength_->store(0, std::memory_order_release);
+        dispatch_async(queue_, ^{
+            if (delegate_) {
+                delegate_.utterance = nil;
+            }
+            if (synthesizer_) {
+                [synthesizer_ stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+            }
+        });
     }
 
     ~MacSystemSpeech() override
     {
-        reset();
-        synthesizer_.delegate = nil;
+        generation_->fetch_add(1, std::memory_order_acq_rel);
+        active_->store(false, std::memory_order_release);
+        dispatch_sync(queue_, ^{
+            if (delegate_) {
+                delegate_.utterance = nil;
+            }
+            if (synthesizer_) {
+                [synthesizer_ stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                synthesizer_.delegate = nil;
+            }
+            synthesizer_ = nil;
+            delegate_ = nil;
+        });
     }
 
 private:
+    dispatch_queue_t queue_ = nullptr;
     AVSpeechSynthesizer* synthesizer_ = nil;
     GifPetSpeechDelegate* delegate_ = nil;
+    std::shared_ptr<std::atomic<bool>> active_ = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<uint64_t>> generation_ = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<qint64>> rangeStart_ = std::make_shared<std::atomic<qint64>>(-1);
+    std::shared_ptr<std::atomic<qint64>> rangeLength_ = std::make_shared<std::atomic<qint64>>(0);
 };
 }
 

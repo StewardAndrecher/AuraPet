@@ -1442,6 +1442,50 @@ void testEngineeringResilienceAndObservability(const QString& root)
            QStringLiteral("Updater falsely flagged same version as newer"));
     expect(!AppUpdater::isNewerVersion(QStringLiteral("1.0.34"), QStringLiteral("v1.0.33")),
            QStringLiteral("Updater falsely flagged older version as newer"));
+    {
+        QUrl loc;
+        loc.setScheme(QStringLiteral("https"));
+        loc.setHost(QStringLiteral("github.com"));
+        loc.setPath(QStringLiteral("/StewardAndrecher/AuraPet/releases/tag/v1.0.35"));
+        expect(AppUpdater::tagFromRedirectUrl(loc) == QStringLiteral("v1.0.35"),
+               QStringLiteral("Updater failed to extract version tag from 302 redirect URL"));
+        QUrl badLoc;
+        badLoc.setScheme(QStringLiteral("https"));
+        badLoc.setHost(QStringLiteral("github.com"));
+        badLoc.setPath(QStringLiteral("/StewardAndrecher/AuraPet/releases"));
+        expect(AppUpdater::tagFromRedirectUrl(badLoc).isEmpty(),
+               QStringLiteral("Updater falsely extracted tag from non-tag URL"));
+    }
+
+    // 4.6. Repeated construct / destruct lifecycle smoke (ChatSession + SpeechPlayback + PetWindow + RoleLibrary)
+    {
+        const QString lifeDb = QDir(root).filePath(QStringLiteral("lifecycle.sqlite3"));
+        const QString lifeIni = QDir(root).filePath(QStringLiteral("lifecycle.ini"));
+        QString lifeErr;
+        RoleLibrary seedLib;
+        expect(seedLib.open(lifeDb, lifeErr), lifeErr);
+        const QString seedRole = seedLib.add(QStringLiteral("LifePet"), image(), lifeErr);
+        expect(!seedRole.isEmpty(), lifeErr);
+        for (int iter = 0; iter < 5; ++iter) {
+            RoleLibrary lib;
+            expect(lib.open(lifeDb, lifeErr), lifeErr);
+            QSettings s(lifeIni, QSettings::IniFormat);
+            ChatSession cs(lib, s);
+            cs.setRole(seedRole);
+            SpeechPlayback sp(s, std::make_unique<TestPcm>(),
+                              std::make_unique<TestSystemSpeech>(),
+                              std::make_unique<TestRecording>());
+            sp.begin(seedRole);
+            sp.submit(QStringLiteral("生命周期测试"), true);
+            sp.reset();
+            PetWindow w;
+            auto asset = decodePetAsset(image(), lifeErr);
+            expect(asset.has_value(), lifeErr);
+            w.setAsset(std::move(*asset), 100);
+        }
+        expect(ChatSession::flushPendingWrites(2000),
+               QStringLiteral("Lifecycle smoke flushPendingWrites timed out"));
+    }
 
     // 5. ChatSession idempotent auto-retry on transient 503 + X-Request-Id trace header
     using namespace ChatSettings;

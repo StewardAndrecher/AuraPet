@@ -32,8 +32,8 @@ if [[ "$(uname -m)" != arm64 ]]; then
     exit 1
 fi
 IFS=. read -r major minor revision <<<"$(/usr/bin/sw_vers -productVersion)"
-if (( major < 14 )); then
-    printf '%s\n' '此 AuraPet 构建需要 macOS 14.0（Sonoma）或更新版本。' >&2
+if (( major < 15 )); then
+    printf '%s\n' '此 AuraPet 构建需要 macOS 15.0（Sequoia）或更新版本。' >&2
     exit 1
 fi
 
