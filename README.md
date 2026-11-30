@@ -5,7 +5,7 @@
 **懂分寸、不挡视线、会听会记的跨平台开源 AI 桌面伙伴**
 
 [![Latest Release](https://img.shields.io/github/v/release/StewardAndrecher/AuraPet?style=flat-square&label=%E6%9C%80%E6%96%B0%E5%8F%91%E8%A1%8C%E7%89%88&color=E8A33E)](https://github.com/StewardAndrecher/AuraPet/releases/latest)
-[![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%2014%2B%20(Apple%20Silicon)%20%7C%20Windows%2010%2F11%20x64-3B82F6?style=flat-square)](docs/安装文档.md)
+[![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%2015%2B%20(Apple%20Silicon)%20%7C%20Windows%2010%2F11%20x64-3B82F6?style=flat-square)](docs/安装文档.md)
 [![Stack](https://img.shields.io/badge/%E5%86%85%E6%A0%B8-Qt%206%20%C2%B7%20C%2B%2B17%20%C2%B7%20SQLite%20WAL-10B981?style=flat-square)](docs/架构说明.md)
 [![Voice](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-Qwen3--TTS%20%E6%9C%AC%E6%9C%BA%E6%B5%81%E5%BC%8F%20%C2%B7%20MLX%20%E5%BE%AE%E8%B0%83-8B5CF6?style=flat-square)](#23-diy-动作工坊--ai-旁白停顿--本机千问语音--安全分享)
 [![License](https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E8%AE%B8%E5%8F%AF-MIT-64748B?style=flat-square)](LICENSE)

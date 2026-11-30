@@ -207,7 +207,7 @@ public:
             return false;
         }
         textLength_ = text.size();
-        estimatedMs_ = qBound<qint64>(800, textLength_ * 170, 30000);
+        estimatedMs_ = qBound<qint64>(qint64(800), qint64(textLength_) * 170, qint64(30000));
         const QString culture = (language == QStringLiteral("ja")) ? QStringLiteral("ja-JP") : QStringLiteral("zh-CN");
         const QString script = QStringLiteral(
             "Add-Type -AssemblyName System.Speech;"

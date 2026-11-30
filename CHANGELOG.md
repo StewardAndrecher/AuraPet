@@ -10,6 +10,8 @@ All notable changes to AuraPet are documented in this file.
 - **编译告警清理**：移除未使用的 `smoothing` 常量、补全 `ActionAsset::recipe` 聚合初始化、消除 `[=, this]` C++20 扩展写法，保证 MSVC / AppleClang 在 C++17 下零告警。
 - **CI 运行器迁移**：GitHub 已于 2026-11-02 退役 `macos-14` 镜像，发布工作流改用 `macos-15`，避免 macOS 任务在分配机器前被直接取消。
 - **系统要求校正**：发行包依赖 Homebrew `macos-15` 预编译库，最低系统要求统一改为 macOS 15.0+（Apple Silicon），避免在 macOS 14 上因 dyld 版本不匹配无法启动。
+- **Windows 构建修复**：`speech_audio_win.cpp` 的 `qBound` 显式统一为 `qint64` 参数，修复 MSVC / Qt 6.7.3 下的重载二义性编译错误。
+- **许可证识别修复**：MIT 正文与第三方组件声明分离到 `NOTICE`，恢复 GitHub 的 MIT 许可证识别。
 
 ### Added
 - **Unified Diagnostics, Resilience & Observability (`app_diagnostics.h/.cpp`)**:

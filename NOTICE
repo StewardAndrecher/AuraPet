@@ -1,0 +1,9 @@
+AuraPet
+Copyright (c) 2026 AuraPet Contributors
+
+This product is licensed under the MIT License. See LICENSE.
+
+Binary distributions bundle third-party components under their own licenses:
+Qt 6 (LGPL-3.0), libavif/AOM/dav1d/libarchive, and optional Qwen3-TTS
+components (Apache-2.0 / MIT). Full attribution, versions and license texts
+are listed in distribution/第三方组件.md and shipped with the installers.
