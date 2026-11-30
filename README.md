@@ -164,9 +164,9 @@
 
 | 发行文件 | 推荐人群 | 体积 | 说明 |
 | --- | --- | :---: | --- |
-| **`AuraPet-<版本>-macOS-arm64-Light.zip`** | **大多数 Mac 用户首选** | ~32 MB | 极简主程序 + 系统语音 + 原声播放 + 一键安装脚本 |
-| **`AuraPet-<版本>-macOS-arm64-Qwen-Offline.zip`** | **想要离线高拟真 AI 配音的 Mac 用户** | ~1.25 GB | 内置已校验 `Qwen3-TTS 0.6B` GGUF 权重，免翻墙免二次下载大模型 |
-| **`AuraPet-<版本>-Windows-x64-Light.zip`** | **Windows 10 / 11 用户** | ~35 MB | Windows 主程序 + 免管理员一键安装与 `.gifpet` 文件关联脚本 |
+| **`AuraPet-<版本>-macOS-arm64-Light.zip`** | **大多数 Mac 用户首选** | ~40 MB | 极简主程序 + 系统语音 + 原声播放 + 一键安装脚本 |
+| **`AuraPet-<版本>-macOS-arm64-Qwen-Offline.zip`** | **想要离线高拟真 AI 配音的 Mac 用户** | ~1.2 GB | 内置已校验 `Qwen3-TTS 0.6B` GGUF 权重，免翻墙免二次下载大模型 |
+| **`AuraPet-<版本>-Windows-x64-Light.zip`** | **Windows 10 / 11 用户** | ~58 MB | Windows 主程序 + 免管理员一键安装与 `.gifpet` 文件关联脚本 |
 | **`AuraPet-<版本>-Kaltsit-RolePack.gifpet`** | **想直接体验完整演示角色的玩家（可选）** | ~50 MB | 授权凯尔希·思衡托角色包（含动图、动作槽、角色卡人设与中日参考音色） |
 
 ### 第 1 步：一键安装主程序
