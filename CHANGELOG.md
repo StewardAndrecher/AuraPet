@@ -8,6 +8,8 @@ All notable changes to AuraPet are documented in this file.
 - **退出流程与对象生命周期**：`DesktopPetManager` 成员声明顺序调整为 `PetBlackboard` / `MacWindowLayerCoordinator` 先于 `pets_`，修复 `PetInstance` 析构回调 `removeSlot()` / `unregisterPet()` 时的 use-after-free（历史 `EXC_BAD_ACCESS` 崩溃根因）。
 - **文档路径纠正**：将 API Key 与本地数据目录说明统一为实际路径 `~/Library/Application Support/Gif-Pet/Gif-Pet/`（Windows 为 `%LOCALAPPDATA%\Gif-Pet\Gif-Pet\`）。
 - **编译告警清理**：移除未使用的 `smoothing` 常量、补全 `ActionAsset::recipe` 聚合初始化、消除 `[=, this]` C++20 扩展写法，保证 MSVC / AppleClang 在 C++17 下零告警。
+- **CI 运行器迁移**：GitHub 已于 2026-11-02 退役 `macos-14` 镜像，发布工作流改用 `macos-15`，避免 macOS 任务在分配机器前被直接取消。
+- **系统要求校正**：发行包依赖 Homebrew `macos-15` 预编译库，最低系统要求统一改为 macOS 15.0+（Apple Silicon），避免在 macOS 14 上因 dyld 版本不匹配无法启动。
 
 ### Added
 - **Unified Diagnostics, Resilience & Observability (`app_diagnostics.h/.cpp`)**:

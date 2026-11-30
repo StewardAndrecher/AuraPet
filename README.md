@@ -130,7 +130,7 @@
 
 ### 2.4 跨平台能力速览（macOS vs Windows）
 
-| 功能模块 | macOS 14.0+ (Apple Silicon) | Windows 10 / 11 (x64) |
+| 功能模块 | macOS 15.0+ (Apple Silicon) | Windows 10 / 11 (x64) |
 | --- | :---: | :---: |
 | 多宠同屏独立养成、无背景网格角色库、`.gifpet` 导入导出 | ✅ | ✅ |
 | 四档智能陪伴（自动感知焦点/全屏）、逗一逗/充个电、灵犀牵引 | ✅ | ✅ |
@@ -170,7 +170,7 @@
 | **`AuraPet-<版本>-Kaltsit-RolePack.gifpet`** | **想直接体验完整演示角色的玩家（可选）** | ~50 MB | 授权凯尔希·思衡托角色包（含动图、动作槽、角色卡人设与中日参考音色） |
 
 ### 第 1 步：一键安装主程序
-- **macOS（Apple Silicon，macOS 14.0+）**：解压后双击 **`安装 AuraPet.command`** → 按弹窗选择「一键安装 AuraPet」（或全量包中的「同时安装千问」），脚本会自动解除下载隔离属性、完成签名校验、安装至 `~/Applications/AuraPet.app` 并启动。
+- **macOS（Apple Silicon，macOS 15.0+）**：解压后双击 **`安装 AuraPet.command`** → 按弹窗选择「一键安装 AuraPet」（或全量包中的「同时安装千问」），脚本会自动解除下载隔离属性、完成签名校验、安装至 `~/Applications/AuraPet.app` 并启动。
 - **Windows（Windows 10 / 11 x64）**：解压后双击 **`安装 AuraPet.bat`** → 输入 `1`（仅装桌宠）或 `2`（同时配置千问目录）回车，自动免管理员安装到 `%LOCALAPPDATA%\AuraPet` 并创建桌面快捷方式。
 
 ### 第 2 步：导入第一个角色
