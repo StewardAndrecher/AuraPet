@@ -2,7 +2,12 @@
 
 All notable changes to AuraPet are documented in this file.
 
-## [Unreleased]
+## [1.0.35] - 2026-11-30
+
+### Fixed
+- **退出流程与对象生命周期**：`DesktopPetManager` 成员声明顺序调整为 `PetBlackboard` / `MacWindowLayerCoordinator` 先于 `pets_`，修复 `PetInstance` 析构回调 `removeSlot()` / `unregisterPet()` 时的 use-after-free（历史 `EXC_BAD_ACCESS` 崩溃根因）。
+- **文档路径纠正**：将 API Key 与本地数据目录说明统一为实际路径 `~/Library/Application Support/Gif-Pet/Gif-Pet/`（Windows 为 `%LOCALAPPDATA%\Gif-Pet\Gif-Pet\`）。
+- **编译告警清理**：移除未使用的 `smoothing` 常量、补全 `ActionAsset::recipe` 聚合初始化、消除 `[=, this]` C++20 扩展写法，保证 MSVC / AppleClang 在 C++17 下零告警。
 
 ### Added
 - **Unified Diagnostics, Resilience & Observability (`app_diagnostics.h/.cpp`)**:

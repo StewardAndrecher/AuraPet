@@ -211,7 +211,7 @@ ctest --test-dir build -C Release --output-on-failure
 ## 🔒 隐私与 API 密钥安全边界
 
 AuraPet 将用户隐私与密钥隔离作为底层硬性约束：
-- **API Key 本机按端点加密隔离**：密钥仅保存在本机当前系统账户私有目录（macOS 为 `~/Library/Application Support/AuraPet/chat-credentials/<接口 SHA-256>` `0600` 权限；Windows 采用 `CryptProtectData` DPAPI 绑定账户加密），切换接口地址不会把旧 Key 发往新服务器。
+- **API Key 本机按端点加密隔离**：密钥仅保存在本机当前系统账户私有目录（macOS 为 `~/Library/Application Support/Gif-Pet/Gif-Pet/chat-credentials/<接口 SHA-256>` `0600` 权限；Windows 采用 `CryptProtectData` DPAPI 绑定账户加密），切换接口地址不会把旧 Key 发往新服务器。
 - **角色包分享零隐私泄漏**：导出 `.gifpet` 采用严格字段白名单，仅打包图像素材、动作槽、角色卡提示词与参考音色，**绝不包含 API Key、服务地址、聊天历史或长期记忆**。
 - **本地优先存储**：所有角色素材、聊天记录与长期记忆均存储在你本机的 SQLite 数据库中，除你主动配置的 AI 对话接口外无任何遥测上报。
 

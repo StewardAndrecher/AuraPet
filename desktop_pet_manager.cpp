@@ -1,5 +1,6 @@
 #include "desktop_pet_manager.h"
 #include "action_editor.h"
+#include "app_updater.h"
 #include "background_task.h"
 #include "behavior_tuning_dialog.h"
 #include "focus_session.h"
@@ -3249,11 +3250,7 @@ void DesktopPetManager::openPreferencesDialog(QWidget* parent, int initialPage)
 
 void DesktopPetManager::openReleasesPage() const
 {
-    QUrl url;
-    url.setScheme(QStringLiteral("https"));
-    url.setHost(QStringLiteral("github.com"));
-    url.setPath(QStringLiteral("/StewardAndrecher/AuraPet/releases/latest"));
-    QDesktopServices::openUrl(url);
+    AppUpdater::checkForUpdates(nullptr, false);
 }
 
 void DesktopPetManager::requestQuit()
@@ -3324,7 +3321,8 @@ void DesktopPetManager::prepareForQuit()
         }
     }
     pets_.clear();
-    QThreadPool::globalInstance()->waitForDone(1500);
+    ChatSession::flushPendingWrites(5000);
+    QThreadPool::globalInstance()->waitForDone(3000);
 }
 
 void DesktopPetManager::publishSocialAd(AdKind kind, const QString& sourceRoleId, const QPointF& center,

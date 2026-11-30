@@ -17,6 +17,7 @@
 #include <QPointer>
 #include <QSettings>
 #include <QtConcurrentRun>
+#include <QThreadPool>
 #include <QTimer>
 
 #include <memory>
@@ -167,6 +168,16 @@ struct LiveReply {
     bool streaming = false;
     bool oversized = false;
 };
+
+QThreadPool* chatPersistencePool()
+{
+    static auto* pool = [] {
+        auto* p = new QThreadPool;
+        p->setMaxThreadCount(1);
+        return p;
+    }();
+    return pool;
+}
 }
 
 ChatSession::ChatSession(RoleLibrary& library, QSettings& settings)
@@ -180,9 +191,15 @@ void ChatSession::resetResilienceForTesting()
     breaker_.reset();
 }
 
+bool ChatSession::flushPendingWrites(int timeoutMs)
+{
+    return chatPersistencePool()->waitForDone(timeoutMs);
+}
+
 ChatSession::~ChatSession()
 {
     cancelRequests();
+    flushPendingWrites(3000);
 }
 
 void ChatSession::setRole(const QString& roleId, bool reload)
@@ -569,7 +586,7 @@ void ChatSession::finishReply(const QString& prompt, QString text, QString error
         } else {
             const QString role = roleId_;
             const QPointer<ChatSession> guard(this);
-            (void)QtConcurrent::run([guard, dbPath, role, prompt, text, proactive]() {
+            (void)QtConcurrent::run(chatPersistencePool(), [guard, dbPath, role, prompt, text, proactive]() {
                 RoleLibrary writer;
                 QString writeErr;
                 if (writer.open(dbPath, writeErr)) {
@@ -581,7 +598,15 @@ void ChatSession::finishReply(const QString& prompt, QString text, QString error
                                 emit guard->historyChanged();
                             }
                         }, Qt::QueuedConnection);
+                    } else {
+                        AppDiagnostics::logEvent(QStringLiteral("ERROR"), QStringLiteral("chat"),
+                                                 QStringLiteral("persist_failed"), {},
+                                                 AuraErrorCode::DatabaseError, -1, writeErr);
                     }
+                } else {
+                    AppDiagnostics::logEvent(QStringLiteral("ERROR"), QStringLiteral("chat"),
+                                             QStringLiteral("persist_open_failed"), {},
+                                             AuraErrorCode::DatabaseError, -1, writeErr);
                 }
             });
         }

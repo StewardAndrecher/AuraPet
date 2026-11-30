@@ -36,6 +36,8 @@ qt_add_executable(gif_pet
     main.cpp
     app_diagnostics.cpp
     app_diagnostics.h
+    app_updater.cpp
+    app_updater.h
     desktop_application.cpp
     desktop_application.h
     desktop_pet_manager.cpp
@@ -136,7 +138,9 @@ target_compile_definitions(gif_pet PRIVATE
 target_link_libraries(gif_pet PRIVATE Qt6::Widgets Qt6::Sql Qt6::Concurrent Qt6::Network avif aurapet_archive)
 
 if(MSVC)
-    target_compile_options(gif_pet PRIVATE /utf-8)
+    target_compile_options(gif_pet PRIVATE /utf-8 /W4)
+else()
+    target_compile_options(gif_pet PRIVATE -Wall -Wextra)
 endif()
 
 if(APPLE)
@@ -220,7 +224,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     qt_add_executable(aurapet_regressions
-        tests/regressions.cpp app_diagnostics.cpp app_diagnostics.h desktop_application.cpp desktop_application.h
+        tests/regressions.cpp app_diagnostics.cpp app_diagnostics.h app_updater.cpp app_updater.h desktop_application.cpp desktop_application.h
         pet_asset.cpp role_library.cpp role_memory.cpp role_share.cpp role_actions.cpp
         role_package.cpp companion_events.cpp random_speech.cpp space_transit.cpp space_transit.h
         pet_motion_rules.cpp pet_motion_rules.h
@@ -237,7 +241,9 @@ if(BUILD_TESTING)
     target_compile_definitions(aurapet_regressions PRIVATE AURAPET_VERSION="${PROJECT_VERSION}" AURAPET_RELEASE_ASSETS=1)
     target_link_libraries(aurapet_regressions PRIVATE Qt6::Widgets Qt6::Sql Qt6::Network Qt6::Concurrent avif aurapet_archive)
     if(MSVC)
-        target_compile_options(aurapet_regressions PRIVATE /utf-8)
+        target_compile_options(aurapet_regressions PRIVATE /utf-8 /W4)
+    else()
+        target_compile_options(aurapet_regressions PRIVATE -Wall -Wextra)
     endif()
     if(APPLE)
         target_sources(aurapet_regressions PRIVATE

@@ -786,7 +786,7 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     // Live BehaviorTuning binding (shared by Page 1 + Page 3)
     // =========================================================================
     auto loadingTuning = std::make_shared<bool>(false);
-    auto pushTuning = [=, this] {
+    auto pushTuning = [=] {
         if (*loadingTuning) {
             return;
         }
@@ -945,7 +945,7 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
     connect(sidebar, &QListWidget::currentRowChanged, stack, &QStackedWidget::setCurrentIndex);
 
-    refreshAll_ = [=, this] {
+    refreshAll_ = [=] {
         {
             QSignalBlocker b1(unifiedDndCheck);
             unifiedDndCheck->setChecked(manager_.focus().doNotDisturb());

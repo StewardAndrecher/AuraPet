@@ -1,4 +1,5 @@
 #include "app_diagnostics.h"
+#include "app_updater.h"
 #include "archive_sdk.h"
 #include "desktop_application.h"
 #include "overlay_interaction.h"
@@ -366,6 +367,7 @@ void testChatPrivacy(const QString& root)
     settings.setValue(privateChatSetting, false);
     expect(chat.speak(), QStringLiteral("Proactive speech did not use the chat service"));
     waitForReply();
+    expect(ChatSession::flushPendingWrites(3000), QStringLiteral("Async chat persistence timed out"));
     const auto history = library.chatHistory(id, 20, error);
     expect(succeeded && payload.contains("private history marker") && payload.contains("retained memory")
         && payload.contains("role identity marker") && payload.contains("recent topic marker"),
@@ -377,6 +379,7 @@ void testChatPrivacy(const QString& root)
     QObject::connect(&chat, &ChatSession::proactiveFailed, &reply, [&] { ++fallbacks; });
     expect(chat.speak(), QStringLiteral("Failure scenario did not start"));
     waitForReply();
+    expect(ChatSession::flushPendingWrites(3000), QStringLiteral("Async chat persistence timed out"));
     expect(fallbacks == 1 && library.chatHistory(id, 20, error).size() == 5,
            QStringLiteral("Proactive failure did not request the local fallback"));
 }
@@ -1428,11 +1431,17 @@ void testEngineeringResilienceAndObservability(const QString& root)
                && qAbs(snap.errorRate - 0.2) < 1e-6 && snap.p50Ms >= 95.0 && snap.p95Ms >= 180.0,
            QStringLiteral("Golden signals calculation mismatch"));
 
-    // 4.5. Retry backoff + jitter bounds
+    // 4.5. Retry backoff + jitter bounds & semantic version updater check
     for (int a = 0; a < 4; ++a) {
         const int d = AppDiagnostics::retryBackoffDelayMs(a, 400, 2000, 0.25);
         expect(d >= 50 && d <= 2500, QStringLiteral("Retry backoff delay out of bounds: %1").arg(d));
     }
+    expect(AppUpdater::isNewerVersion(QStringLiteral("1.0.34"), QStringLiteral("v1.0.35")),
+           QStringLiteral("Updater failed to detect newer patch version"));
+    expect(!AppUpdater::isNewerVersion(QStringLiteral("1.0.34"), QStringLiteral("v1.0.34")),
+           QStringLiteral("Updater falsely flagged same version as newer"));
+    expect(!AppUpdater::isNewerVersion(QStringLiteral("1.0.34"), QStringLiteral("v1.0.33")),
+           QStringLiteral("Updater falsely flagged older version as newer"));
 
     // 5. ChatSession idempotent auto-retry on transient 503 + X-Request-Id trace header
     using namespace ChatSettings;

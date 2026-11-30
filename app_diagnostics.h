@@ -82,4 +82,7 @@ void recordMetric(const QString& domain, qint64 latencyMs, bool ok);
 DomainMetrics metricsSnapshot(const QString& domain);
 void resetMetricsForTesting();
 QString logFilePath();
+
+void installCrashHandler();
+QString consumePendingCrashReport();
 }

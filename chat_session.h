@@ -39,6 +39,7 @@ public:
     bool busy() const { return preparing_ || active_ != nullptr || retryTimer_.isActive(); }
     bool proactiveReply() const { return proactiveReply_; }
     void resetResilienceForTesting();
+    static bool flushPendingWrites(int timeoutMs = 5000);
 
     bool send(const QString& prompt, QString& error);
     bool speak();

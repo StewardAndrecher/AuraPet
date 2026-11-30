@@ -15,6 +15,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 CircuitBreaker::CircuitBreaker(int failureThreshold, qint64 openDurationMs)
     : failureThreshold_(qMax(1, failureThreshold)), openDurationMs_(qMax<qint64>(500, openDurationMs))
@@ -343,5 +352,77 @@ void resetMetricsForTesting()
 {
     QMutexLocker lock(&diagMutex());
     metricBuckets().clear();
+}
+
+namespace {
+char gCrashLogPath[1024] = {};
+
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+void writeCrashStack(int sig) noexcept
+{
+    if (gCrashLogPath[0] != '\0') {
+        const int fd = ::open(gCrashLogPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            const char header[] = "AuraPet Fatal Crash Report\nSignal: ";
+            (void)::write(fd, header, sizeof(header) - 1);
+            char sigBuf[16] = {};
+            const int n = std::snprintf(sigBuf, sizeof(sigBuf), "%d\n", sig);
+            if (n > 0) {
+                (void)::write(fd, sigBuf, static_cast<size_t>(n));
+            }
+            void* frames[64];
+            const int count = ::backtrace(frames, 64);
+            ::backtrace_symbols_fd(frames, count, fd);
+            ::close(fd);
+        }
+    }
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+#endif
+} // namespace
+
+void installCrashHandler()
+{
+    const QString root = SettingsStore::dataPath();
+    if (root.isEmpty()) {
+        return;
+    }
+    const QString logsDir = QDir(root).filePath(QStringLiteral("logs"));
+    QDir().mkpath(logsDir);
+    const QByteArray encoded = QFile::encodeName(QDir(logsDir).filePath(QStringLiteral("last-crash.log")));
+    if (encoded.size() > 0 && static_cast<size_t>(encoded.size()) < sizeof(gCrashLogPath)) {
+        std::memcpy(gCrashLogPath, encoded.constData(), static_cast<size_t>(encoded.size()) + 1);
+    }
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+    for (const int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL}) {
+        std::signal(sig, writeCrashStack);
+    }
+#endif
+    std::set_terminate([] {
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+        writeCrashStack(SIGABRT);
+#else
+        std::abort();
+#endif
+    });
+}
+
+QString consumePendingCrashReport()
+{
+    const QString root = SettingsStore::dataPath();
+    if (root.isEmpty()) {
+        return {};
+    }
+    const QDir logsDir(QDir(root).filePath(QStringLiteral("logs")));
+    const QString pending = logsDir.filePath(QStringLiteral("last-crash.log"));
+    if (!QFileInfo::exists(pending) || QFileInfo(pending).size() == 0) {
+        return {};
+    }
+    const QString archived = logsDir.filePath(QStringLiteral("crash-%1.log").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+    if (QFile::rename(pending, archived)) {
+        return archived;
+    }
+    return pending;
 }
 } // namespace AppDiagnostics

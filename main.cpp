@@ -1,3 +1,5 @@
+#include "app_diagnostics.h"
+#include "app_updater.h"
 #include "desktop_application.h"
 #include "desktop_pet_manager.h"
 #include "focus_session.h"
@@ -13,6 +15,7 @@
 
 #include <QCommandLineParser>
 #include <QDebug>
+#include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
@@ -20,10 +23,13 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QPainter>
+#include <QPushButton>
 #include <QSettings>
 #include <QSystemTrayIcon>
 #include <QTranslator>
+#include <QUrl>
 
 namespace {
 bool isRolePackage(const QString& path)
@@ -71,6 +77,7 @@ QIcon menuBarIcon()
 int main(int argc, char* argv[])
 {
     DesktopApplication app(argc, argv);
+    AppDiagnostics::installCrashHandler();
     app.setApplicationName(QStringLiteral("AuraPet"));
     app.setApplicationDisplayName(QStringLiteral("AuraPet"));
     app.setOrganizationName(QStringLiteral("AuraPet"));
@@ -306,5 +313,24 @@ int main(int argc, char* argv[])
         }
     }
     app.startFileDelivery();
+    const QString crashReport = AppDiagnostics::consumePendingCrashReport();
+    if (!crashReport.isEmpty()) {
+        QTimer::singleShot(400, &manager, [crashReport] {
+            QMessageBox box;
+            box.setWindowTitle(QStringLiteral("检测到上次异常退出"));
+            box.setIcon(QMessageBox::Warning);
+            box.setText(QStringLiteral("AuraPet 上次运行时发生了意外崩溃，已自动保存本地崩溃日志。"));
+            box.setInformativeText(QStringLiteral("日志文件：%1\n你可以打开日志目录查看，或提交到 GitHub Issues 帮助排查。").arg(crashReport));
+            auto* openBtn = box.addButton(QStringLiteral("打开崩溃日志"), QMessageBox::AcceptRole);
+            box.addButton(QStringLiteral("知道了"), QMessageBox::RejectRole);
+            box.exec();
+            if (box.clickedButton() == openBtn) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(crashReport));
+            }
+        });
+    }
+    QTimer::singleShot(3500, &manager, [] {
+        AppUpdater::checkForUpdates(nullptr, true);
+    });
     return app.exec();
 }

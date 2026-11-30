@@ -201,7 +201,7 @@ std::optional<ActionAsset> importFrameSequence(ActionSlot slot, QWidget* parent)
     preview->setMovie(nullptr);
     if (choice == QDialog::Accepted && rendered) {
         return ActionAsset{QStringLiteral("序列帧 · %1 帧 / %2 FPS").arg(list->count()).arg(fps->value()),
-                           std::move(rendered->source)};
+                           std::move(rendered->source), {}};
     }
     return std::nullopt;
 }

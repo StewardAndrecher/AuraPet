@@ -55,7 +55,9 @@ jobs:
 
   build-windows:
     name: Windows x64
-    runs-on: windows-latest
+    # Pin to Windows Server 2022: windows-latest now ships without VS 2022,
+    # while Qt 6.7.3 msvc2019_64 and the MSVC generator below need it.
+    runs-on: windows-2022
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

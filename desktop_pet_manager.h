@@ -370,11 +370,14 @@ private:
     VoiceTraining& voiceTraining_;
     QString builtInPath_;
 
-    std::vector<std::unique_ptr<PetInstance>> pets_;
+    // 注意：blackboard_ / windowLayers_ 必须比 pets_ 先声明、后析构。
+    // PetInstance 析构时会回调 manager_.blackboard().removeSlot() 与
+    // manager_.windowLayers().unregisterPet()，若它们先于 pets_ 析构会触发 use-after-free。
     PetBlackboard blackboard_;
 #ifdef Q_OS_MACOS
     MacWindowLayerCoordinator windowLayers_;
 #endif
+    std::vector<std::unique_ptr<PetInstance>> pets_;
     std::function<void(QMenu&)> hotkeyMenuBuilder_;
     std::unique_ptr<HotkeyPreferencesBridge> hotkeyBridge_;
     QPointer<PreferencesDialog> preferencesDialog_;

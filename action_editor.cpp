@@ -117,7 +117,7 @@ bool editRoleActions(RoleLibrary& library, const QString& roleId, const QString&
             QMessageBox::warning(&dialog, QStringLiteral("无法设置动作"), loaded->second);
             return;
         }
-        saveAction(slot, {QFileInfo(path).fileName(), loaded->first->source});
+        saveAction(slot, {QFileInfo(path).fileName(), loaded->first->source, {}});
     });
 #ifdef Q_OS_MACOS
     QObject::connect(sequence, &QPushButton::clicked, &dialog, [&] {

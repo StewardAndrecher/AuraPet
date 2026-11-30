@@ -7,7 +7,6 @@ namespace {
 constexpr double pi = 3.14159265358979323846;
 constexpr double softMargin = 36;
 constexpr double maxAcceleration = 620;
-constexpr double smoothing = 0.18;
 
 double length(QPointF point) { return std::hypot(point.x(), point.y()); }
 

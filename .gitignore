@@ -25,6 +25,8 @@ chat-credentials/
 # Local test archives & personal non-demo assets (GitHub README demo uses docs/demo/kaltsit-demo.gif)
 /gif示例.zip
 /图片示例.zip
+/gif示例/
+/图片示例/
 /凯猫.gif
 /凯猫.avif
 /凯尔希思衡托.avif
