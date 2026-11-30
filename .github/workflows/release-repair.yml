@@ -1,0 +1,50 @@
+name: Release Asset Repair
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        default: v1.0.35
+      windows_run:
+        description: Workflow run id that produced aurapet-windows-x64
+        required: true
+      macos_run:
+        description: Workflow run id that produced aurapet-macos-arm64
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download platform artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run download "${{ inputs.windows_run }}" --name aurapet-windows-x64 --dir repair-win
+          gh run download "${{ inputs.macos_run }}" --name aurapet-macos-arm64 --dir repair-mac
+          ls -lh repair-win repair-mac
+
+      - name: Replace platform assets and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION.txt)"
+          gh release upload "${{ inputs.tag }}" repair-win/*.zip repair-mac/*.zip --clobber
+          {
+            cat repair-win/*SHA256SUMS.txt repair-mac/*SHA256SUMS.txt
+            echo "379f4b93f05f97b50dfba8ff21fb205436e099ac626cc016bee9235a25c65ba3  AuraPet-${VERSION}-macOS-arm64-Qwen-Offline.zip"
+            echo "1e4d93f7aeeb330b26f5c2d7aba2d711fc7625216429a51424b481a80d6f7969  AuraPet-${VERSION}-Kaltsit-RolePack.gifpet"
+            echo "07f7e2843b9fd1a54336c9f93d1fa2af6777fb565937297720e3455e87ca007c  AuraPet-${VERSION}-Cover.png"
+            echo "1cbacfe902b44cde564806a3346d99274df287af8580534948cf291ec28e3555  AuraPet-${VERSION}-Teaser.mp4"
+          } > "AuraPet-${VERSION}-SHA256SUMS.txt"
+          gh release upload "${{ inputs.tag }}" "AuraPet-${VERSION}-SHA256SUMS.txt" --clobber
+          gh release edit "${{ inputs.tag }}" -F distribution/release-notes-v1.0.35.md
+          cat "AuraPet-${VERSION}-SHA256SUMS.txt"

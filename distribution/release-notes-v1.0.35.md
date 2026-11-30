@@ -20,6 +20,7 @@
 | `AuraPet-1.0.35-Windows-x64-Light.zip` | Windows 10 / 11 x64 | 约 27 MB，主程序 + 一键安装脚本 |
 | `AuraPet-1.0.35-Kaltsit-RolePack.gifpet` | 可选角色包 | 授权凯尔希·思衡托角色包，约 50 MB |
 | `AuraPet-1.0.35-Cover.png` | 宣传物料 | 1920×1080 发布海报 |
+| `AuraPet-1.0.35-Teaser.mp4` | 宣传物料 | 15 秒 1080p 发布短片，含功能演示与下载二维码 |
 
 校验值见 `AuraPet-1.0.35-SHA256SUMS.txt`。
 
