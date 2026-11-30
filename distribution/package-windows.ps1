@@ -29,7 +29,16 @@ try {
     if (-not (Test-Path $windeployqt)) {
         throw "windeployqt.exe not found in $QtBinDir"
     }
-    & $windeployqt --release --no-translations --no-compiler-runtime --dir $AppDir (Join-Path $AppDir "AuraPet.exe")
+    & $windeployqt --release --no-translations --dir $AppDir (Join-Path $AppDir "AuraPet.exe")
+
+    # MSVC runtime must ship with the app: Windows 10/11 do not guarantee
+    # vcruntime140_1.dll, and Qt's MSVC build links against it.
+    foreach ($runtimeDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+        $runtimePath = Join-Path $AppDir $runtimeDll
+        if (-not (Test-Path $runtimePath)) {
+            throw "MSVC runtime $runtimeDll was not deployed by windeployqt"
+        }
+    }
 
     # Copy vcpkg runtime DLLs (libavif, aom, dav1d, archive, zlib, etc.)
     if ($VcpkgBinDir -and (Test-Path $VcpkgBinDir)) {

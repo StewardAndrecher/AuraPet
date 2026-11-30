@@ -10,7 +10,8 @@ All notable changes to AuraPet are documented in this file.
 - **编译告警清理**：移除未使用的 `smoothing` 常量、补全 `ActionAsset::recipe` 聚合初始化、消除 `[=, this]` C++20 扩展写法，保证 MSVC / AppleClang 在 C++17 下零告警。
 - **CI 运行器迁移**：GitHub 已于 2026-11-02 退役 `macos-14` 镜像，发布工作流改用 `macos-15`，避免 macOS 任务在分配机器前被直接取消。
 - **系统要求校正**：发行包依赖 Homebrew `macos-15` 预编译库，最低系统要求统一改为 macOS 15.0+（Apple Silicon），避免在 macOS 14 上因 dyld 版本不匹配无法启动。
-- **Windows 构建修复**：`speech_audio_win.cpp` 的 `qBound` 显式统一为 `qint64` 参数；`role_package.cpp` / `voice_training.cpp` 的 `QString::arg` 改为 `QString::number` + `rightJustified`；`random_speech.cpp` 的 `QJsonObject` 迭代改用 `begin/end`，修复 MSVC + Qt 6.7.3 下的重载二义性与 API 兼容问题。
+- **Windows 构建修复**：`speech_audio_win.cpp` 的 `qBound` 显式统一为 `qint64`；`role_package.cpp` / `voice_training.cpp` 的 `QString::arg` 改为 `QString::number` + `rightJustified`；`random_speech.cpp` 的 `QJsonObject` 迭代改用 `begin/end`，修复 MSVC + Qt 6.7.3 下的重载二义性与 API 兼容问题。
+- **Windows 打包修复**：`windeployqt` 现在随包部署 MSVC 运行库（`vcruntime140` / `vcruntime140_1` / `msvcp140`），并在打包脚本中校验，避免用户机器缺少 VC++ 运行库导致启动失败。
 - **许可证识别修复**：MIT 正文与第三方组件声明分离到 `NOTICE`，恢复 GitHub 的 MIT 许可证识别。
 
 ### Added
