@@ -10,7 +10,7 @@
 [![Voice](https://img.shields.io/badge/%E8%AF%AD%E9%9F%B3-Qwen3--TTS%20%E6%9C%AC%E6%9C%BA%E6%B5%81%E5%BC%8F%20%C2%B7%20MLX%20%E5%BE%AE%E8%B0%83-8B5CF6?style=flat-square)](#23-diy-动作工坊--ai-旁白停顿--本机千问语音--安全分享)
 [![License](https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E8%AE%B8%E5%8F%AF-MIT-64748B?style=flat-square)](LICENSE)
 
-[**🎯 它有什么用？**](#-aurapet-能用来做什么四大核心用处) · [**✨ 核心功能图解**](#-核心功能全景图解) · [**🎮 交互手势与快捷键**](#-30-秒上手交互手势与全局快捷键) · [**🚀 懒人一键部署**](#-下载与-3-步懒人一键部署) · [**📖 使用文档**](docs/使用文档.md) · [**📦 安装文档**](docs/安装文档.md) · [**🏗 架构说明**](docs/架构说明.md)
+[**🌐 官网 / 在线演示**](https://stewardandrecher.github.io/AuraPet/) · [**🎯 它有什么用？**](#-aurapet-能用来做什么四大核心用处) · [**✨ 核心功能图解**](#-核心功能全景图解) · [**🎮 交互手势与快捷键**](#-30-秒上手交互手势与全局快捷键) · [**🚀 懒人一键部署**](#-下载与-3-步懒人一键部署) · [**📖 使用文档**](docs/使用文档.md) · [**📦 安装文档**](docs/安装文档.md) · [**🏗 架构说明**](docs/架构说明.md)
 
 </div>
 
