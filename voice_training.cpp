@@ -354,7 +354,7 @@ bool importTranscriptDataset(RoleShare& share, const QString& chosen, QString& e
                 error = QStringLiteral("语料含缺失音频、重复文件、缺失台词或超出容量上限。");
                 return false;
             }
-            const auto key = prefix + QStringLiteral("%1.wav").arg(++index, 3, 10, u'0');
+            const auto key = prefix + QStringLiteral("%1.wav").arg(QString::number(++index).rightJustified(3, u'0'));
             share.files.insert(key, asset);
             const auto name = row.value(QStringLiteral("name")).toString(QFileInfo(source).fileName());
             share.corpusNames.insert(key, name.endsWith(QStringLiteral(".wav"), Qt::CaseInsensitive) ? name : key.section(u'/', -1));

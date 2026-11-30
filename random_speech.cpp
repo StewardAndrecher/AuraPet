@@ -135,7 +135,7 @@ bool validateRandomSpeech(const QJsonObject& config, QString& error)
         ids.insert(id);
     }
     const auto selected = recordings.toObject();
-    for (auto it = selected.cbegin(); it != selected.cend(); ++it) {
+    for (auto it = selected.begin(); it != selected.end(); ++it) {
         if (!isRandomSpeechRecording(it.key()) || !digestSyntax.match(it.value().toString()).hasMatch()) {
             error = QStringLiteral("原声选择包含无效的录音。");
             return false;
@@ -175,7 +175,7 @@ QList<RandomSpeechChoice> randomSpeechChoices(const RoleShare& share)
             choices.append({QStringLiteral("line/") + line.id, line.text, {}, {}});
         }
     }
-    for (auto it = config.recordings.cbegin(); it != config.recordings.cend(); ++it) {
+    for (auto it = config.recordings.begin(); it != config.recordings.end(); ++it) {
         const auto path = it.key();
         const auto name = share.corpusNames.value(path).toString(path.section(u'/', -1));
         const auto caption = share.corpusTexts.value(path).toString().trimmed();

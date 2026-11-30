@@ -564,7 +564,7 @@ bool replaceRoleCorpusFolder(RoleShare& share, const QString& language, const QS
             error = QStringLiteral("「%1」不是有效的 WAV，或语音合计超过 128 MiB。").arg(wav.fileName());
             return false;
         }
-        const auto key = prefix + QStringLiteral("%1.wav").arg(++index, 3, 10, u'0');
+        const auto key = prefix + QStringLiteral("%1.wav").arg(QString::number(++index).rightJustified(3, u'0'));
         const auto oldKey = previousPaths.value(wav.fileName());
         if (share.corpusTexts.contains(oldKey) && audio == share.files.value(oldKey)) {
             candidate.corpusTexts.insert(key, share.corpusTexts.value(oldKey));
