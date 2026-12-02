@@ -83,6 +83,12 @@ int main(int argc, char* argv[])
     app.setApplicationDisplayName(QStringLiteral("AuraPet"));
     app.setOrganizationName(QStringLiteral("AuraPet"));
     app.setApplicationVersion(QStringLiteral(AURAPET_VERSION));
+#ifdef Q_OS_WIN
+    // Windows has no bundle icon: set the runtime icon explicitly so every
+    // window (role library, dialogs, crash prompts) uses the same artwork
+    // as the executable resource.
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/Glow.png")));
+#endif
     app.setQuitOnLastWindowClosed(false);
     QTranslator english;
     if (QLocale::system().language() == QLocale::English && english.load(QStringLiteral(":/i18n/aurapet_en.qm"))) {
@@ -280,7 +286,13 @@ int main(int argc, char* argv[])
 
     QMenu trayMenu;
     manager.setupGlobalMenu(trayMenu, true);
+#ifdef Q_OS_WIN
+    // menuBarIcon() is a black template glyph intended for the macOS menu bar;
+    // on a dark Windows taskbar it becomes invisible. Use the colored app icon.
+    QSystemTrayIcon tray(app.windowIcon(), &app);
+#else
     QSystemTrayIcon tray(menuBarIcon(), &app);
+#endif
     const auto updateTrayStatus = [&] {
         QString status = QStringLiteral("AuraPet");
         if (focus.phase() == FocusSession::Phase::Completed) {
@@ -299,6 +311,16 @@ int main(int argc, char* argv[])
     updateTrayStatus();
     tray.setContextMenu(&trayMenu);
     tray.show();
+#ifdef Q_OS_WIN
+    // Windows users expect a left click / double click on the tray icon to
+    // bring the pets back instead of only exposing the context menu.
+    QObject::connect(&tray, &QSystemTrayIcon::activated, &manager,
+        [&manager](QSystemTrayIcon::ActivationReason reason) {
+            if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+                manager.showAndRaiseAll();
+            }
+        });
+#endif
 
     QObject::connect(&app, &DesktopApplication::showRequested, &manager, &DesktopPetManager::showAndRaiseAll);
     QObject::connect(&app, &DesktopApplication::fileRequested, &manager, [&](const QString& path) {

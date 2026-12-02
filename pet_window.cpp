@@ -19,9 +19,28 @@
 #include <cmath>
 #include <utility>
 
-PetWindow::PetWindow()
-    : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
+namespace {
+// The pet is a desktop overlay, not an application window. On Windows the
+// default top-level window registers a taskbar button (and an Alt+Tab entry)
+// for every pet, so mark it as a tool window there. macOS keeps its existing
+// window level/behavior untouched.
+Qt::WindowFlags petWindowFlags()
 {
+    Qt::WindowFlags flags = Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint;
+#ifdef Q_OS_WIN
+    flags |= Qt::Tool;
+#endif
+    return flags;
+}
+} // namespace
+
+PetWindow::PetWindow()
+    : QWidget(nullptr, petWindowFlags())
+{
+#ifdef Q_OS_WIN
+    // Showing pets at startup must not steal focus from the user's work.
+    setAttribute(Qt::WA_ShowWithoutActivating);
+#endif
     setAttribute(Qt::WA_TranslucentBackground);
     setAcceptDrops(true);
     setWindowTitle(QStringLiteral("AuraPet"));

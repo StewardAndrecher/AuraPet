@@ -22,6 +22,7 @@
 #include <QFontMetrics>
 #include <QFutureWatcher>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QInputDialog>
@@ -37,6 +38,7 @@
 #include <QPushButton>
 #include <QQueue>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShowEvent>
@@ -216,6 +218,7 @@ public:
         movie_.reset();
         firstFrame_ = {};
         scaledStatic_ = {};
+        scaledFrame_ = {};
         targetRect_ = {};
         animated_ = false;
         loading_ = true;
@@ -228,6 +231,7 @@ public:
         movie_.reset();
         firstFrame_ = {};
         scaledStatic_ = {};
+        scaledFrame_ = {};
         targetRect_ = {};
         animated_ = false;
         loading_ = false;
@@ -246,15 +250,34 @@ public:
 
             if (asset->movie) {
                 movie_ = std::move(asset->movie);
-                movie_->setScaledSize(pixelFit);
                 animated_ = true;
-                connect(movie_.get(), &QMovie::frameChanged, this, [this] { requestCleanRepaint(); });
+                // Do not ask QMovie for a scaled stream: on some Windows GIF
+                // decoders that path re-composites transparent frames onto the
+                // previous canvas and leaves onion-skin trails. Decode at native
+                // size and downscale the finished frame ourselves.
+                const QPixmap initial = movie_->currentPixmap();
+                const QPixmap& first = initial.isNull() ? firstFrame_ : initial;
+                scaledFrame_ = first.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                scaledFrame_.setDevicePixelRatio(dpr);
+                connect(movie_.get(), &QMovie::frameChanged, this, [this, pixelFit, dpr] {
+                    if (!movie_) {
+                        return;
+                    }
+                    const QPixmap frame = movie_->currentPixmap();
+                    if (frame.isNull()) {
+                        return;
+                    }
+                    scaledFrame_ = frame.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    scaledFrame_.setDevicePixelRatio(dpr);
+                    requestCleanRepaint();
+                });
                 if (isVisible() && inViewport_) {
                     startOrResume();
                 }
             } else {
                 scaledStatic_ = firstFrame_.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
                 scaledStatic_.setDevicePixelRatio(dpr);
+                scaledFrame_ = scaledStatic_;
             }
         }
         requestCleanRepaint();
@@ -308,6 +331,10 @@ protected:
     void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
+        // Transparent GIF frames are composited over whatever the widget's
+        // backing store already contains. Erase to the card surface first so a
+        // frame can never blend with the previous frame (onion-skin trails).
+        painter.fillRect(rect(), palette().color(QPalette::Window));
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
 
@@ -319,10 +346,8 @@ protected:
             painter.setFont(f);
             painter.drawText(rect().adjusted(0, 12, 0, 0), Qt::AlignCenter, QStringLiteral("加载中…"));
         } else if (movie_) {
-            QPixmap current = movie_->currentPixmap();
-            if (!current.isNull()) {
-                current.setDevicePixelRatio(qMax(1.0, devicePixelRatioF()));
-                painter.drawPixmap(targetRect_, current);
+            if (!scaledFrame_.isNull()) {
+                painter.drawPixmap(targetRect_, scaledFrame_);
             } else if (!firstFrame_.isNull()) {
                 painter.drawPixmap(targetRect_, firstFrame_);
             }
@@ -401,6 +426,7 @@ private:
 
     QPixmap firstFrame_;
     QPixmap scaledStatic_;
+    QPixmap scaledFrame_;
     QRect targetRect_;
     std::unique_ptr<QMovie> movie_;
     bool animated_ = false;
@@ -872,7 +898,15 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     dialog.setWindowModality(Qt::NonModal);
     dialog.setWindowTitle(QStringLiteral("角色库"));
     dialog.setAcceptDrops(true);
-    dialog.resize(888, 630);
+    // Keep the usual 888x630 window, but never open larger than the screen:
+    // Windows laptops at 125%/150% scaling otherwise clip the header buttons.
+    QSize preferredSize(888, 630);
+    if (const auto* screen = QGuiApplication::primaryScreen()) {
+        const QSize available = screen->availableGeometry().size();
+        preferredSize.setWidth(qMin(preferredSize.width(), available.width() - 32));
+        preferredSize.setHeight(qMin(preferredSize.height(), available.height() - 64));
+    }
+    dialog.resize(preferredSize.expandedTo(QSize(490, 440)));
     dialog.setMinimumSize(490, 440);
 
     RoleLibraryChoice choice;

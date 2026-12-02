@@ -213,8 +213,19 @@ else()
         win_companion_services.cpp
     )
     if(WIN32)
+        # Embed the .ico into the executable (Explorer, shortcut, taskbar) and
+        # also into Qt resources for runtime window/tray icons.
+        set(AURAPET_ICON_WIN "${CMAKE_CURRENT_SOURCE_DIR}/distribution/assets/Glow.ico")
+        set(AURAPET_WIN_RC "${CMAKE_CURRENT_BINARY_DIR}/aurapet_windows.rc")
+        configure_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/distribution/aurapet_windows.rc.in"
+            "${AURAPET_WIN_RC}"
+            @ONLY)
+        target_sources(gif_pet PRIVATE
+            "${AURAPET_WIN_RC}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/distribution/aurapet_windows.qrc")
+        set_target_properties(gif_pet PROPERTIES AUTORCC ON WIN32_EXECUTABLE TRUE)
         target_link_libraries(gif_pet PRIVATE winmm crypt32 user32 shell32 advapi32)
-        set_target_properties(gif_pet PROPERTIES WIN32_EXECUTABLE TRUE)
     endif()
 endif()
 
