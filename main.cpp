@@ -102,6 +102,9 @@ int main(int argc, char* argv[])
     const QCommandLineOption restoreLibrary(QStringLiteral("restore-role-library"),
         QStringLiteral("退出桌宠后，从指定备份恢复本地角色库。"), QStringLiteral("备份路径"));
     parser.addOption(restoreLibrary);
+    const QCommandLineOption openRoleLibrary(QStringLiteral("open-role-library"),
+        QStringLiteral("启动后直接打开角色库窗口（便于自动化与截图验证）。"));
+    parser.addOption(openRoleLibrary);
     parser.addPositionalArgument(QStringLiteral("素材"), QStringLiteral("图片或 GIF 的路径。"),
                                  QStringLiteral("[素材]"));
     parser.process(app);
@@ -358,5 +361,8 @@ int main(int argc, char* argv[])
     QTimer::singleShot(3500, &manager, [] {
         AppUpdater::checkForUpdates(nullptr, true);
     });
+    if (parser.isSet(openRoleLibrary)) {
+        QTimer::singleShot(0, &manager, [&manager] { manager.openRoleLibrary(); });
+    }
     return app.exec();
 }
