@@ -34,6 +34,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPalette>
 #include <QPointer>
 #include <QPushButton>
 #include <QQueue>
@@ -334,7 +335,24 @@ protected:
         // Transparent GIF frames are composited over whatever the widget's
         // backing store already contains. Erase to the card surface first so a
         // frame can never blend with the previous frame (onion-skin trails).
-        painter.fillRect(rect(), palette().color(QPalette::Window));
+        QColor backdrop = palette().color(QPalette::Window);
+#ifdef Q_OS_WIN
+        // The Windows 11 style can expose a translucent accent tint as
+        // QPalette::Window. Filling such a color with SourceOver never erases
+        // the previous frame; replace the whole stage with an opaque color.
+        if (backdrop.alpha() == 0 && parentWidget()) {
+            backdrop = parentWidget()->palette().color(QPalette::Window);
+        }
+        if (backdrop.alpha() == 0) {
+            backdrop = QGuiApplication::palette().color(QPalette::Window);
+        }
+        backdrop.setAlpha(255);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(rect(), backdrop);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+#else
+        painter.fillRect(rect(), backdrop);
+#endif
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
 
@@ -800,6 +818,13 @@ private:
             grid_->setRowStretch(r, 0);
         }
         grid_->setRowStretch(totalRows, 1);
+        // Reflowing from the narrow first pass to the final width leaves the
+        // old tile positions in the canvas backing store on Windows; repaint
+        // the whole canvas so only the current grid remains.
+        update();
+        if (auto* viewport = parentWidget()) {
+            viewport->update();
+        }
     }
 
     QGridLayout* grid_ = nullptr;
@@ -898,6 +923,21 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     dialog.setWindowModality(Qt::NonModal);
     dialog.setWindowTitle(QStringLiteral("角色库"));
     dialog.setAcceptDrops(true);
+#ifdef Q_OS_WIN
+    // The Windows 11 style exposes a translucent QPalette::Window (meant for
+    // Mica). This app does not enable Mica, so every window/card/preview fill
+    // becomes a no-op and the previous frames or grid remain visible. Force an
+    // opaque theme background so ordinary SourceOver fills erase cleanly.
+    QPalette libraryPalette = dialog.palette();
+    QColor windowColor = libraryPalette.color(QPalette::Base);
+    if (windowColor.alpha() == 0) {
+        const bool darkTheme = libraryPalette.color(QPalette::WindowText).lightness() > 128;
+        windowColor = darkTheme ? QColor(34, 36, 42) : QColor(247, 247, 249);
+    }
+    windowColor.setAlpha(255);
+    libraryPalette.setColor(QPalette::Window, windowColor);
+    dialog.setPalette(libraryPalette);
+#endif
     // Keep the usual 888x630 window, but never open larger than the screen:
     // Windows laptops at 125%/150% scaling otherwise clip the header buttons.
     QSize preferredSize(888, 630);
