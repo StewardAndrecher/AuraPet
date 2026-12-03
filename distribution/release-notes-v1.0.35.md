@@ -1,6 +1,6 @@
 # AuraPet v1.0.35
 
-一次面向「极致轻量无感、macOS + Windows 双端原生顺滑体验与本地音色训练/推理全链路打通」的全面重构版。本次 Release 精简整理为三个核心发行包：**macOS 轻装包**、**Windows 轻装包** 与 **Windows GPT-SoVITS v2Pro 全装包**。
+一次面向「极致轻量无感、macOS + Windows 双端原生顺滑体验与本地音色训练/推理全链路打通」的全面重构版。本次 Release 提供两个核心发行包：**macOS 轻装包** 与 **Windows 轻装包**；**Windows GPT-SoVITS v2Pro 全装包**（约 1.4 GB）受构建机磁盘与 GitHub 单文件 2 GiB 限制，延后至后续版本单独发布。
 
 ## 核心更新与修复
 
@@ -20,13 +20,12 @@
   - 角色卡内置离线台词识别引擎（Whisper）一键下载安装；
   - GPT-SoVITS v2Pro / v2ProPlus 自动匹配 CUDA 版本、纯 Python `jieba_fast` 兼容层、内置 FFmpeg、代理安全的 NLTK 词典预置、自动补齐 `resampy` 与 `fast_langdetect` 目录，以及 Windows Job Object 子进程树干净回收。
 
-## 下载（三大发行包）
+## 下载（轻装包）
 
 | 文件 | 适用平台 | 说明 |
 | --- | --- | --- |
 | `AuraPet-1.0.35-macOS-arm64-Light.zip` | macOS 15.0+（Apple Silicon） | **macOS 轻装包**：约 40 MB，主程序 + 系统语音 + 原声播放 + 一键安装脚本 |
 | `AuraPet-1.0.35-Windows-x64-Light.zip` | Windows 10 / 11 x64 | **Windows 轻装包**：约 58 MB，主程序 + MSVC 运行库 + 一键安装脚本（可按需一键安装本地语音） |
-| `AuraPet-1.0.35-Windows-x64-GPTSoVITS-v2Pro.zip` | Windows 10 / 11 x64（推荐 NVIDIA 显卡） | **Windows GPT-SoVITS v2Pro 全装包**：约 1.4 GB，包含 Windows 主程序 + 官方 GPT-SoVITS 源码与完整 v2ProPlus 离线预训练权重（`s1v3`、`s2Gv2ProPlus`、`s2Dv2ProPlus`、`chinese-hubert-base`、`chinese-roberta-wwm-ext-large`、`sv`、`nltk_data`），一键安装免下模型 |
 
 校验值见 `AuraPet-1.0.35-SHA256SUMS.txt`。
 
@@ -34,7 +33,7 @@
 
 1. 下载对应压缩包并完整解压。
 2. **macOS**：双击 `安装 AuraPet.command` 按提示完成安装。
-3. **Windows 轻装包 / GPT-SoVITS v2Pro 全装包**：双击 `安装 AuraPet.bat`，按默认选项 `1` 一键部署（全装包会自动部署离线模型并匹配本机 GPU/CUDA 环境）。
+3. **Windows 轻装包**：双击 `安装 AuraPet.bat`，按默认选项 `1` 一键部署；需要本地高拟真配音时，可在应用内「对话与语音 → 本地语音服务」一键下载 GPT-SoVITS v2ProPlus（约 2.2 GB）。
 4. 首次启动可直接拖入 `.gifpet` 角色包或任意透明 GIF / PNG / AVIF。
 
 > macOS 包使用 ad-hoc 签名，首次打开若被 Gatekeeper 拦截，请右键「打开」或直接运行安装脚本。

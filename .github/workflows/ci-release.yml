@@ -58,7 +58,7 @@ jobs:
             dist/*SHA256SUMS.txt
 
   build-windows:
-    name: Windows x64 (Light + GPT-SoVITS v2Pro Full)
+    name: Windows x64 (Light)
     # Pin to Windows Server 2022: windows-latest now ships without VS 2022,
     # while Qt 6.7.3 msvc2019_64 and the MSVC generator below need it.
     runs-on: windows-2022
@@ -97,30 +97,18 @@ jobs:
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin;$env:PATH"
           ctest --test-dir build -C Release --output-on-failure
 
-      - name: Set up Python for GPT-SoVITS v2Pro offline model bundle
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Fetch clean GPT-SoVITS v2Pro / v2ProPlus source & pretrained weights
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade huggingface_hub
-          python voice/setup_gptsovits.py bundle-models --install-dir "$env:RUNNER_TEMP\gsv-bundle" --variant v2ProPlus
-
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Package Windows Light & GPT-SoVITS v2Pro Full Installers
+      - name: Package Windows Light Installer
         shell: pwsh
         run: |
           .\distribution\package-windows.ps1 `
             -BuiltExe "build\Release\AuraPet.exe" `
             -QtBinDir "$env:QT_ROOT_DIR\bin" `
             -VcpkgBinDir "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" `
-            -GptSovitsBundleDir "$env:RUNNER_TEMP\gsv-bundle\GPT-SoVITS" `
             -OutputDir "dist"
           Get-ChildItem dist | Format-Table Name, Length
 
@@ -132,16 +120,8 @@ jobs:
             dist/*Windows-x64-Light.zip
             dist/*SHA256SUMS.txt
 
-      - name: Upload Windows GPT-SoVITS v2Pro Full artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: aurapet-windows-x64-gptsovits-v2pro
-          compression-level: 0
-          path: |
-            dist/*Windows-x64-GPTSoVITS-v2Pro.zip
-
   release:
-    name: Publish / Overwrite GitHub Release (3 Packages)
+    name: Publish / Overwrite GitHub Release (2 Packages)
     needs: [ build-macos, build-windows ]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -149,7 +129,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all 3 release package artifacts
+      - name: Download release package artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -164,7 +144,7 @@ jobs:
           ls -lh release-assets/
           cat "release-assets/AuraPet-${VERSION}-SHA256SUMS.txt"
 
-      - name: Overwrite existing Release with the 3 packages
+      - name: Overwrite existing Release with the 2 packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

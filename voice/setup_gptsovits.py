@@ -15,6 +15,18 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+
+def _force_utf8_streams():
+    """Windows 控制台默认用 cp1252/cp936，直接 print 中文会抛 UnicodeEncodeError（GitHub Actions 上就是这样挂的）。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_force_utf8_streams()
+
 GSV_REPO_PATH = "/RVC-Boss/GPT-SoVITS.git"
 GSV_HF_REPO = "lj1995/GPT-SoVITS"
 
