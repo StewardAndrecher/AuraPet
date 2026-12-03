@@ -1,15 +1,14 @@
 #pragma once
 
 #include "app_diagnostics.h"
+#include "role_library.h"
 
 #include <QElapsedTimer>
-#include <QNetworkAccessManager>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 #include <QUrl>
 
-class QNetworkReply;
 class QSettings;
 class RoleLibrary;
 
@@ -32,11 +31,11 @@ public:
     ChatSession(RoleLibrary& library, QSettings& settings);
     ~ChatSession() override;
 
-    void setRole(const QString& roleId, bool reload = false);
+    void setRole(const QString& roleId, bool reload = false, const QString& knownRoleName = {});
     QString roleId() const { return roleId_; }
     QString roleName() const { return roleName_; }
     QString summaryStatus() const { return summaryStatus_; }
-    bool busy() const { return preparing_ || active_ != nullptr || retryTimer_.isActive(); }
+    bool busy() const { return preparing_ || activeRequestId_ != 0 || retryTimer_.isActive(); }
     bool proactiveReply() const { return proactiveReply_; }
     void resetResilienceForTesting();
     static bool flushPendingWrites(int timeoutMs = 5000);
@@ -64,15 +63,15 @@ private:
                               const QString& prompt, bool proactive, bool privateSession,
                               const QString& traceId, int attempt);
     void finishReply(const QString& prompt, QString text, QString error, bool proactive, bool privateSession);
+    void startPreparedSummary(const QUrl& url, const QString& key, const QByteArray& payload,
+                              const QString& roleId, const SummaryBatch& batch, quint64 summaryGen);
     void cancelRequests();
-    void cancelRequest(QNetworkReply*& request);
     void setSummaryStatus(const QString& status);
 
     RoleLibrary& library_;
     QSettings& settings_;
-    QNetworkAccessManager network_;
-    QNetworkReply* active_ = nullptr;
-    QNetworkReply* summaryReply_ = nullptr;
+    quint64 activeRequestId_ = 0;
+    quint64 summaryRequestId_ = 0;
     QElapsedTimer summaryAttempt_;
     QTimer retryTimer_;
     CircuitBreaker breaker_{4, 20000};
@@ -80,7 +79,9 @@ private:
     QString roleName_;
     QString summaryStatus_;
     quint64 requestGen_ = 0;
+    quint64 summaryGen_ = 0;
     bool preparing_ = false;
+    bool summaryPreparing_ = false;
     bool stopped_ = false;
     bool proactiveEnabled_ = true;
     bool proactiveReply_ = false;

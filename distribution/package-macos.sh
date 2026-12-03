@@ -12,6 +12,7 @@ set -euo pipefail
 source="$(cd "$(dirname "$0")/.." && pwd -P)"
 dist="$source/distribution"
 version="$(tr -d '[:space:]' < "$source/VERSION.txt")"
+arch="${TARGET_ARCH:-$(uname -m)}"
 sign_identity="${CODESIGN_IDENTITY:--}"
 notary_profile="${NOTARY_PROFILE:-}"
 
@@ -42,7 +43,9 @@ copy_common_docs() {
     if [[ -f "$source/docs/安装文档.md" ]]; then /bin/cp -p "$source/docs/安装文档.md" "$stage_dir/"; fi
     if [[ -f "$source/docs/使用文档.md" ]]; then /bin/cp -p "$source/docs/使用文档.md" "$stage_dir/"; fi
     /bin/chmod +x "$stage_dir/安装 AuraPet.command"
-    /bin/cp "$source/voice/server.py" "$source/voice/metal_backend.py" "$source/voice/README.md" \
+    /bin/cp "$source/voice/server.py" "$source/voice/metal_backend.py" "$source/voice/setup_qwen.py" \
+            "$source/voice/setup_gptsovits.py" "$source/voice/train_gptsovits.py" "$source/voice/train_role.py" \
+            "$source/voice/transcribe_role.py" "$source/voice/requirements.txt" "$source/voice/README.md" \
             "$source/voice/voices.example.json" "$dist/models.sha256" "$stage_dir/voice/"
     /bin/cp "$dist/第三方组件.md" "$source/LICENSE" "$stage_dir/licenses/"
 }
@@ -56,7 +59,7 @@ if [[ "${1:-}" == "--ci" ]]; then
     qt="$(cd "$3" && pwd -P)"
     mkdir -p "$4"
     output="$(cd "$4" && pwd -P)"
-    edition_light="AuraPet-$version-macOS-arm64-Light"
+    edition_light="AuraPet-$version-macOS-$arch-Light"
     work="$(mktemp -d "$output/.assembly.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
 
@@ -91,8 +94,8 @@ if [[ "${1:-}" == "--full-with-models" ]]; then
     qt="$(cd "$4" && pwd -P)"
     mkdir -p "$5"
     output="$(cd "$5" && pwd -P)"
-    edition_light="AuraPet-$version-macOS-arm64-Light"
-    edition_full="AuraPet-$version-macOS-arm64-Qwen-Offline"
+    edition_light="AuraPet-$version-macOS-$arch-Light"
+    edition_full="AuraPet-$version-macOS-$arch-Qwen-Offline"
     work="$(mktemp -d "$output/.assembly.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
 
@@ -158,7 +161,10 @@ mkdir -p "$app/Contents" "$stage/licenses" "$stage/voice/runtime/bin" "$stage/vo
 /usr/bin/ditto "$dependencies/Contents/Frameworks" "$app/Contents/Frameworks"
 /usr/bin/ditto "$dependencies/Contents/PlugIns" "$app/Contents/PlugIns"
 executable="$app/Contents/MacOS/AuraPet"
-xcrun install_name_tool -change /opt/homebrew/opt/libavif/lib/libavif.16.dylib @rpath/libavif.16.dylib "$executable" || true
+while IFS= read -r avif_dep; do
+    [[ -n "$avif_dep" ]] || continue
+    xcrun install_name_tool -change "$avif_dep" "@rpath/$(basename "$avif_dep")" "$executable" || true
+done < <(/usr/bin/otool -L "$executable" | awk '/libavif.*\.dylib/{print $1}')
 while IFS= read -r rpath; do
     if [[ "$rpath" != @executable_path/../Frameworks ]]; then
         xcrun install_name_tool -delete_rpath "$rpath" "$executable"
@@ -170,9 +176,11 @@ copy_common_docs "$stage"
 /bin/cp -p "$dist/一键安装千问.command" "$stage/"
 /bin/chmod +x "$stage/一键安装千问.command"
 /bin/cp "$licenses/"*.txt "$stage/licenses/"
-if [[ -f "$qt/sbom/qtbase-6.12.0.spdx.json" ]]; then
-    /bin/cp "$qt/sbom/qtbase-6.12.0.spdx.json" "$stage/licenses/"
-fi
+for sbom_file in "$qt"/sbom/qtbase-*.spdx.json; do
+    if [[ -f "$sbom_file" ]]; then
+        /bin/cp "$sbom_file" "$stage/licenses/"
+    fi
+done
 
 portable="$stage/voice/runtime"
 pyhome="$runtime/python"

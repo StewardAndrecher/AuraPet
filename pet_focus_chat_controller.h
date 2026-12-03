@@ -33,4 +33,5 @@ private:
     qint64 lastLeaderAttemptMs_ = 0;
     bool aiBanterInProgress_ = false;
     int reminderCursor_ = 0;
+    int saveStateTick_ = 0;
 };

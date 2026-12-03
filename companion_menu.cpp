@@ -192,8 +192,11 @@ void FocusNotice::placeBesidePet()
             }
         }
     }
-    move(qBound(area.left(), target.x(), qMax(area.left(), area.right() + 1 - width())),
-         qBound(area.top(), target.y(), qMax(area.top(), area.bottom() + 1 - height())));
+    const QPoint nextPos(qBound(area.left(), target.x(), qMax(area.left(), area.right() + 1 - width())),
+                         qBound(area.top(), target.y(), qMax(area.top(), area.bottom() + 1 - height())));
+    if (pos() != nextPos) {
+        move(nextPos);
+    }
 }
 
 bool FocusNotice::eventFilter(QObject* watched, QEvent* event)

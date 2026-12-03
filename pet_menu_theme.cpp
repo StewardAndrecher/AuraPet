@@ -643,7 +643,7 @@ PetQuickControls::PetQuickControls()
 
     topBtn_ = new QuickToggleTile(
         MenuGlyph::LayerOrder, QStringLiteral("保持置顶"),
-        QStringLiteral("开启时浮现在所有窗口上方；关闭时位于活跃窗口下第二层"), this);
+        QStringLiteral("开启时始终浮现在所有窗口上方；关闭时恢复普通窗口（也可在右键菜单切换活跃窗口下第二层）"), this);
     connect(topBtn_, &QAbstractButton::clicked, this, [this](bool checked) {
         if (topToggled) topToggled(checked);
     });

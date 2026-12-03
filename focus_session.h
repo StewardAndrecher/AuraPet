@@ -17,6 +17,7 @@ public:
     enum class EndAction { Bounce, Happy, Text };
 
     explicit FocusSession(QSettings& settings);
+    ~FocusSession() override;
 
     Phase phase() const { return phase_; }
     bool active() const;
@@ -26,6 +27,7 @@ public:
     int recommendedBreakMinutes() const;
     QString todayLabel() const;
     void recordInteraction();
+    void flushPendingStatistics();
     EndAction endAction() const { return endAction_; }
     QString remainingLabel() const;
 
@@ -57,6 +59,8 @@ private:
 
     QSettings& settings_;
     QTimer clock_;
+    QTimer statsSaveTimer_;
+    bool statsDirty_ = false;
     Phase phase_ = Phase::Idle;
     TimerKind kind_ = TimerKind::Focus;
     QDate statsDate_;

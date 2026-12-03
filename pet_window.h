@@ -1,6 +1,8 @@
 #pragma once
 
-#include <QMovie>
+#include "pet_animation_player.h"
+
+#include <QElapsedTimer>
 #include <QPixmap>
 #include <QTimer>
 #include <QVariantAnimation>
@@ -12,6 +14,12 @@
 struct PetAsset;
 class QKeyEvent;
 class QScreen;
+
+enum class PetWindowLayerMode {
+    Normal = 0,
+    AlwaysOnTop = 1,
+    SecondLayer = 2,
+};
 
 class PetWindow : public QWidget {
 public:
@@ -31,9 +39,12 @@ public:
     void moveToDisplay(const QScreen* display);
     int scalePercent() const;
     const QPixmap& previewPixmap() const { return firstFrame_; }
+    bool clickThrough() const { return clickThrough_; }
     void setClickThrough(bool enabled);
-    bool alwaysOnTop() const { return alwaysOnTop_; }
+    bool alwaysOnTop() const { return layerMode_ == PetWindowLayerMode::AlwaysOnTop; }
     void setAlwaysOnTop(bool enabled);
+    PetWindowLayerMode layerMode() const { return layerMode_; }
+    void setLayerMode(PetWindowLayerMode mode);
     bool isDragging() const { return dragMoved_; }
     void setAimLean(qreal degrees);
     void setTransitPose(qreal leanDegrees, qreal scaleX, qreal scaleY);
@@ -62,27 +73,34 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
+#endif
 
 private:
     void placeOnDisplay(const QPoint& position, const QScreen* display, bool snapToEdge);
+    void applyDragMove(const QPoint& nextPos);
+    void flushPendingDragMove();
+    void syncAnimationPixelSize();
     void resumeAnimation();
     void resumeAction();
     void clearAction();
     void recomputeBaseSize(bool preserveFootAnchor);
 
     QPixmap firstFrame_;
-    QPixmap cachedIdleScaled_;
-    QSize cachedIdlePixelSize_;
-    int cachedIdleFrameNumber_ = -2;
-    std::unique_ptr<QMovie> movie_;
+    PetAnimationPlayer idlePlayer_;
     QPixmap actionFrame_;
-    std::unique_ptr<QMovie> actionMovie_;
+    PetAnimationPlayer actionPlayer_;
     QTimer actionHold_;
     QVariantAnimation bounceAnimation_;
     QVariantAnimation listenAckAnimation_;
     QTimer thinkingBreathTimer_;
+    QTimer dragFlushTimer_;
+    QElapsedTimer dragMoveClock_;
+    QPoint pendingDragTarget_;
+    bool hasPendingDragTarget_ = false;
     int holdRemaining_ = 0;
-    int precedingActionFrame_ = -1;
+    quint64 visualNormGen_ = 0;
     QSize rawAssetSize_;
     QSize baseSize_;
     QRectF visualNormRect_{0.0, 0.0, 1.0, 1.0};
@@ -90,7 +108,8 @@ private:
     int targetVisualSizePx_ = 170;
     int scalePercent_ = 100;
     bool primaryOnly_ = false;
-    bool alwaysOnTop_ = true;
+    bool clickThrough_ = false;
+    PetWindowLayerMode layerMode_ = PetWindowLayerMode::AlwaysOnTop;
     bool movieStarted_ = false;
     bool dragMoved_ = false;
     bool suppressClickRelease_ = false;

@@ -68,8 +68,11 @@ PetInstance* DesktopPetManager::findPet(const QString& roleId) const
 
 bool DesktopPetManager::eventFilter(QObject* watched, QEvent* event)
 {
+    if (event->type() != QEvent::KeyPress) {
+        return QObject::eventFilter(watched, event);
+    }
     const auto& activePets = pets();
-    if (event->type() == QEvent::KeyPress && !activePets.empty()) {
+    if (!activePets.empty()) {
         QWidget* focused = QApplication::focusWidget();
         if (focused && (qobject_cast<QLineEdit*>(focused) || qobject_cast<QPlainTextEdit*>(focused)
                         || qobject_cast<QTextEdit*>(focused) || qobject_cast<QKeySequenceEdit*>(focused)
@@ -307,9 +310,29 @@ bool DesktopPetManager::allAlwaysOnTop() const
 
 void DesktopPetManager::setAllAlwaysOnTop(bool enabled)
 {
-    stored_.native().setValue(QStringLiteral("pet/alwaysOnTop"), enabled);
+    setAllLayerMode(enabled ? PetWindowLayerMode::AlwaysOnTop : PetWindowLayerMode::Normal);
+}
+
+std::optional<PetWindowLayerMode> DesktopPetManager::uniformLayerMode() const
+{
+    const auto& activePets = pets();
+    if (activePets.empty()) {
+        return stored_.layerMode({});
+    }
+    const PetWindowLayerMode first = activePets.front()->layerMode();
+    for (const auto& pet : activePets) {
+        if (pet->layerMode() != first) {
+            return std::nullopt;
+        }
+    }
+    return first;
+}
+
+void DesktopPetManager::setAllLayerMode(PetWindowLayerMode mode)
+{
+    stored_.setLayerMode({}, mode);
     for (const auto& pet : pets()) {
-        pet->setAlwaysOnTop(enabled);
+        pet->setLayerMode(mode);
     }
 }
 
@@ -500,6 +523,7 @@ void DesktopPetManager::prepareForQuit()
     quitting_ = true;
     focusChat_->stopTimers();
     formation_->stopTimers();
+    focus_.flushPendingStatistics();
     saveAllStates();
     if (preferencesDialog_) {
         preferencesDialog_->hide();

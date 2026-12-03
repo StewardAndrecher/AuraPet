@@ -261,6 +261,11 @@ PetAsset makePlayableAsset(PreparedPetAsset prepared)
         playbackBuffer->open(QIODevice::ReadOnly);
         movie->setDevice(playbackBuffer);
         movie->setFormat("gif");
+        const int frames = movie->frameCount();
+        const qint64 estimatedBytes = qint64(frame.width()) * qint64(frame.height()) * 4LL * qMax(1, frames);
+        if (frames > 1 && estimatedBytes <= 48LL * 1024LL * 1024LL) {
+            movie->setCacheMode(QMovie::CacheAll);
+        }
         return PetAsset{std::move(prepared.source), std::move(frame), std::move(movie)};
     }
     return PetAsset{std::move(prepared.source), std::move(frame), nullptr};

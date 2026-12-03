@@ -78,7 +78,18 @@ ActivityMeter::~ActivityMeter()
 
 void ActivityMeter::setAsset(const PetAsset& asset)
 {
-    const auto key = QCryptographicHash::hash(asset.source, QCryptographicHash::Sha256);
+    // Fast constant-time fingerprint so multi-megabyte GIFs never stall the UI thread with full SHA-256
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    const qint64 sz = asset.source.size();
+    hasher.addData(QByteArrayView(reinterpret_cast<const char*>(&sz), sizeof(sz)));
+    if (sz <= 4096) {
+        hasher.addData(asset.source);
+    } else {
+        hasher.addData(QByteArrayView(asset.source.constData(), 1024));
+        hasher.addData(QByteArrayView(asset.source.constData() + sz / 2 - 512, 1024));
+        hasher.addData(QByteArrayView(asset.source.constData() + sz - 1024, 1024));
+    }
+    const auto key = hasher.result();
     if (key == assetKey_) {
         return;
     }
@@ -211,12 +222,18 @@ void ActivityMeter::syncPosition()
                         bounds.width() * canvas.width(), bounds.height() * canvas.height());
     const auto* screen = pet_.screen();
     const QRect area = screen ? screen->availableGeometry() : pet_.frameGeometry().adjusted(-24, -24, 24, 24);
-    setFixedHeight(qMin(area.height(), qMax(8, qRound(anchor.height())) + 2 * glowPadding));
+    const int targetH = qMin(area.height(), qMax(8, qRound(anchor.height())) + 2 * glowPadding);
+    if (height() != targetH || minimumHeight() != targetH || maximumHeight() != targetH) {
+        setFixedHeight(targetH);
+    }
     const int right = qRound(anchor.right() + gap - (meterWidth - trackWidth) / 2.0);
     const int left = qRound(anchor.left() - gap - (meterWidth + trackWidth) / 2.0);
     const int x = right + width() > area.right() + 1 && left >= area.left() ? left : right;
-    move(qBound(area.left(), x, qMax(area.left(), area.right() + 1 - width())),
-         qBound(area.top(), qRound(anchor.top()) - glowPadding, qMax(area.top(), area.bottom() + 1 - height())));
+    const QPoint targetPos(qBound(area.left(), x, qMax(area.left(), area.right() + 1 - width())),
+                           qBound(area.top(), qRound(anchor.top()) - glowPadding, qMax(area.top(), area.bottom() + 1 - height())));
+    if (pos() != targetPos) {
+        move(targetPos);
+    }
 }
 
 bool ActivityMeter::eventFilter(QObject* watched, QEvent* event)

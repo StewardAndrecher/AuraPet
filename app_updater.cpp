@@ -1,13 +1,12 @@
 #include "app_updater.h"
 #include "app_diagnostics.h"
+#include "background_network.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QMessageBox>
-#include <QNetworkAccessManager>
 #include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QPointer>
 #include <QPushButton>
 #include <QSettings>
@@ -106,63 +105,59 @@ void checkForUpdates(QWidget* parent, bool silentIfUpToDate)
     }
 
     const QString traceId = AppDiagnostics::newTraceId();
-    auto* manager = new QNetworkAccessManager(qApp);
-    // Use HEAD on /releases/latest with ManualRedirectPolicy to parse the 302 Location tag,
-    // avoiding GitHub anonymous REST API 60 req/hr 403 rate limits entirely.
-    QNetworkRequest req(releasesLatestWebUrl());
-    req.setRawHeader("User-Agent", QByteArray("AuraPet/") + QByteArray(AURAPET_VERSION));
-    req.setRawHeader("X-Request-Id", traceId.toUtf8());
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    req.setTransferTimeout(6000);
-
+    // Use HEAD on /releases/latest on the dedicated background network thread so TLS/proxy/DNS
+    // initialization never causes a startup or GIF playback hitch on the GUI thread.
+    const BackgroundNetwork::HeaderList headers{
+        {"User-Agent", QByteArray("AuraPet/") + QByteArray(AURAPET_VERSION)},
+        {"X-Request-Id", traceId.toUtf8()},
+    };
     const QPointer<QWidget> anchor(parent);
-    QNetworkReply* reply = manager->head(req);
-    QObject::connect(reply, &QNetworkReply::finished, manager, [manager, reply, anchor, silentIfUpToDate, traceId, current] {
-        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const auto netErr = reply->error();
-        const QUrl redirectTarget = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
-        const QUrl resolvedUrl = redirectTarget.isRelative()
-            ? releasesLatestWebUrl().resolved(redirectTarget)
-            : redirectTarget;
-        reply->deleteLater();
-        manager->deleteLater();
+    (void)BackgroundNetwork::head(
+        releasesLatestWebUrl(), headers, 6000, false,
+        [anchor, silentIfUpToDate, traceId, current](const BackgroundNetwork::HttpResponse& resp) {
+            const int code = resp.statusCode;
+            const auto netErr = resp.networkError;
+            const QUrl redirectTarget = resp.redirectTarget;
+            const QUrl resolvedUrl = redirectTarget.isRelative()
+                ? releasesLatestWebUrl().resolved(redirectTarget)
+                : redirectTarget;
 
-        const QUrl fallbackUrl = releasesLatestWebUrl();
-        const QString tag = (code >= 300 && code < 400) ? tagFromRedirectUrl(resolvedUrl) : QString{};
-        if (netErr != QNetworkReply::NoError || tag.isEmpty()) {
-            AppDiagnostics::logEvent(QStringLiteral("WARN"), QStringLiteral("updater"), QStringLiteral("check_failed"),
-                                     traceId, AppDiagnostics::classifyHttpError(code, netErr).code, -1,
-                                     QStringLiteral("HTTP %1").arg(code));
-            if (silentIfUpToDate) {
+            const QUrl fallbackUrl = releasesLatestWebUrl();
+            const QString tag = (code >= 300 && code < 400) ? tagFromRedirectUrl(resolvedUrl) : QString{};
+            if (netErr != QNetworkReply::NoError || tag.isEmpty()) {
+                AppDiagnostics::logEvent(QStringLiteral("WARN"), QStringLiteral("updater"), QStringLiteral("check_failed"),
+                                         traceId, AppDiagnostics::classifyHttpError(code, netErr).code, -1,
+                                         QStringLiteral("HTTP %1").arg(code));
+                if (silentIfUpToDate) {
+                    return;
+                }
+                QMessageBox box(anchor.data());
+                box.setWindowTitle(QStringLiteral("检查更新"));
+                box.setIcon(QMessageBox::Information);
+                box.setText(QStringLiteral("暂时无法获取最新版本信息"));
+                box.setInformativeText(QStringLiteral("当前版本：v%1\n你可以稍后再试，或直接打开 Releases 页面查看。").arg(current));
+                auto* openBtn = box.addButton(QStringLiteral("打开 Releases 页面"), QMessageBox::AcceptRole);
+                box.addButton(QStringLiteral("关闭"), QMessageBox::RejectRole);
+                box.exec();
+                if (box.clickedButton() == openBtn) {
+                    QDesktopServices::openUrl(fallbackUrl);
+                }
                 return;
             }
-            QMessageBox box(anchor.data());
-            box.setWindowTitle(QStringLiteral("检查更新"));
-            box.setIcon(QMessageBox::Information);
-            box.setText(QStringLiteral("暂时无法获取最新版本信息"));
-            box.setInformativeText(QStringLiteral("当前版本：v%1\n你可以稍后再试，或直接打开 Releases 页面查看。").arg(current));
-            auto* openBtn = box.addButton(QStringLiteral("打开 Releases 页面"), QMessageBox::AcceptRole);
-            box.addButton(QStringLiteral("关闭"), QMessageBox::RejectRole);
-            box.exec();
-            if (box.clickedButton() == openBtn) {
-                QDesktopServices::openUrl(fallbackUrl);
+
+            QSettings settings;
+            settings.setValue(lastCheckKey, QDateTime::currentSecsSinceEpoch());
+            settings.setValue(lastTagKey, tag);
+            settings.setValue(lastUrlKey, resolvedUrl.toString());
+
+            if (isNewerVersion(current, tag)) {
+                AppDiagnostics::logEvent(QStringLiteral("INFO"), QStringLiteral("updater"), QStringLiteral("update_available"),
+                                         traceId, AuraErrorCode::Ok, -1, tag);
+                showUpdatePrompt(anchor.data(), tag, current, resolvedUrl);
+            } else if (!silentIfUpToDate) {
+                QMessageBox::information(anchor.data(), QStringLiteral("检查更新"),
+                                         QStringLiteral("当前已是最新版本（v%1）。").arg(current));
             }
-            return;
-        }
-
-        QSettings settings;
-        settings.setValue(lastCheckKey, QDateTime::currentSecsSinceEpoch());
-        settings.setValue(lastTagKey, tag);
-        settings.setValue(lastUrlKey, resolvedUrl.toString());
-
-        if (isNewerVersion(current, tag)) {
-            AppDiagnostics::logEvent(QStringLiteral("INFO"), QStringLiteral("updater"), QStringLiteral("update_available"),
-                                     traceId, AuraErrorCode::Ok, -1, tag);
-            showUpdatePrompt(anchor.data(), tag, current, resolvedUrl);
-        } else if (!silentIfUpToDate) {
-            QMessageBox::information(anchor.data(), QStringLiteral("检查更新"),
-                                     QStringLiteral("当前已是最新版本（v%1）。").arg(current));
-        }
-    });
+        });
 }
 } // namespace AppUpdater

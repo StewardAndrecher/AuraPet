@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <QPointer>
+#include <QRect>
 #include <QTimer>
 
 #include <functional>
@@ -61,6 +62,7 @@ private:
     QTimer timer_;
     QElapsedTimer clock_;
     QPointer<QScreen> screen_;
+    QRect cachedWorkArea_;
     QMetaObject::Connection workAreaChanged_;
     QPoint pressPosition_;
     bool enabled_ = false;

@@ -67,6 +67,7 @@ public:
     bool initialize(const QList<QRect>& occupiedRects, QString& error);
     void refreshFromLibrary(bool reloadIdleAsset);
     void saveState(bool force = true);
+    void scheduleSaveState();
 
     void syncQuietMode();
     void applyPrimaryOnly(bool primaryOnly);
@@ -86,8 +87,10 @@ public:
         return spaceTransitActive_ ? spaceTransitPlan_.landingPos.toPoint() : window_.pos();
     }
 #endif
-    bool alwaysOnTop() const { return alwaysOnTop_; }
+    bool alwaysOnTop() const { return layerMode_ == PetWindowLayerMode::AlwaysOnTop; }
     void setAlwaysOnTop(bool enabled);
+    PetWindowLayerMode layerMode() const { return layerMode_; }
+    void setLayerMode(PetWindowLayerMode mode);
     bool roaming() const;
     void setRoaming(bool enabled);
     bool lockedInPlace() const { return lockedInPlace_; }
@@ -126,6 +129,7 @@ public:
     bool sayEventLine(const QJsonObject& binding, bool atFocusStart = false);
     bool runBinding(const QJsonObject& binding, bool atFocusStart = false);
     bool runEvent(CompanionEvent event);
+    QJsonObject eventBinding(CompanionEvent event) const { return companionEvents_.binding(event); }
     void handleFocusCompleted(bool announceBanner, bool allowFallbackVoice);
     void announceBanner(const QString& text);
     bool pollReminder(const QDateTime& now, bool anyVoiceBusy);
@@ -145,7 +149,9 @@ private:
     void selectKibble(const QString& kibble, bool persist);
     void scheduleNextProactive(const QDateTime& now);
     bool triggerProactiveSpeech(const QDateTime& now);
-    void playRandomSpeechFromShareAsync(const RoleShare& share);
+    bool isSpeechRequestInFlight() const;
+    bool playRandomSpeechFromShareAsync(const RoleShare& share, bool userTriggered = false);
+    void extractPackagedVoiceRefsAsync(const QJsonObject& voices);
     QString activeOverrideTag() const;
     void updateMenuState();
     QString resolveRoleName() const;
@@ -174,6 +180,8 @@ private:
     QHash<int, PreparedPetAsset> cachedActions_;
     quint64 actionLoadGen_ = 0;
     quint64 speechLoadGen_ = 0;
+    quint64 voiceRefGen_ = 0;
+    QTimer stateSaveTimer_;
     std::function<void(const QString&)> pendingBanterCallback_;
 
     ChatSession chat_;
@@ -182,6 +190,8 @@ private:
     RandomSpeechDraw speechDraw_;
     bool chatActivity_ = false;
     bool historyOpen_ = false;
+    bool pendingDoubleClickSpeech_ = false;
+    bool speechLoadInFlight_ = false;
     QAction* voiceTestAction_ = nullptr;
 #ifdef Q_OS_MACOS
     QTimer spaceTransitTimer_;
@@ -196,6 +206,7 @@ private:
     PetQuickControls* quickControls_ = nullptr;
     QAction* scaleInfoAction_ = nullptr;
     QAction* topLayerRadio_ = nullptr;
+    QAction* normalLayerRadio_ = nullptr;
     QAction* secondLayerRadio_ = nullptr;
     QAction* dismissAction_ = nullptr;
     QAction* visibilityAction_ = nullptr;
@@ -222,6 +233,6 @@ private:
     bool lockedInPlace_ = false;
     bool formationHold_ = false;
     bool followAllSpaces_ = true;
-    bool alwaysOnTop_ = true;
+    PetWindowLayerMode layerMode_ = PetWindowLayerMode::AlwaysOnTop;
     bool editingActions_ = false;
 };

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPainterPath>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -42,6 +43,16 @@ private:
     qreal scrollTarget_ = 0;
     double thinkingPhase_ = 0;
     QPoint tailAnchor_;
+    QPainterPath cachedCloudPath_;
+    QSize cachedCloudSize_;
+    bool cachedCloudCompact_ = false;
+    int cachedMeasureCapW_ = 0;
+    int cachedMeasureCapH_ = 0;
+    int cachedNaturalWidth_ = 0;
+    int cachedNaturalHeight_ = 0;
+    int cachedMinRegionW_ = 0;
+    int cachedMinRegionH_ = 0;
+    bool measureDirty_ = true;
     int preferredWidth_ = 0;
     int preferredHeight_ = 0;
     Side side_ = Side::Above;

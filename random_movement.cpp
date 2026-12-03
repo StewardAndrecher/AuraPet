@@ -1,4 +1,5 @@
 #include "random_movement.h"
+#include "runtime_profile.h"
 
 #include <QApplication>
 #include <QCursor>
@@ -176,8 +177,9 @@ void RandomMovement::postpone()
         const double jitter = 0.45 + QRandomGenerator::global()->generateDouble() * 0.9;
         rules_.resumeAt(window_.pos(), jitter);
     }
-    const bool activeMotion = directed || canRoam();
-    const int desiredInterval = activeMotion ? 16 : 200;
+    const bool activeMotion = directed || (canRoam() && !rules_.velocity().isNull());
+    const int activeMs = RuntimeProfile::motionFrameIntervalMs(window_.screen());
+    const int desiredInterval = activeMotion ? activeMs : (canRoam() ? 50 : 200);
     const auto desiredType = activeMotion ? Qt::PreciseTimer : Qt::CoarseTimer;
     if (timer_.interval() != desiredInterval || timer_.timerType() != desiredType) {
         timer_.setTimerType(desiredType);
@@ -207,11 +209,14 @@ void RandomMovement::tick()
             timer_.setInterval(200);
         }
     } else if (auto* screen = window_.screen()) {
-        if (timer_.interval() != 16) {
-            timer_.setTimerType(Qt::PreciseTimer);
-            timer_.setInterval(16);
-        }
         advanceMovement(elapsed, *screen, directed);
+        const bool isMoving = directed || !rules_.velocity().isNull();
+        const int nextInterval = isMoving ? RuntimeProfile::motionFrameIntervalMs(screen) : 50;
+        const auto nextType = isMoving ? Qt::PreciseTimer : Qt::CoarseTimer;
+        if (timer_.interval() != nextInterval || timer_.timerType() != nextType) {
+            timer_.setTimerType(nextType);
+            timer_.setInterval(nextInterval);
+        }
     }
     if (onActivity_ && previousActivity != rules_.activity()) {
         onActivity_(rules_.activity());
@@ -229,14 +234,18 @@ void RandomMovement::advanceMovement(double elapsed, QScreen& screen, bool direc
     if (&screen != screen_) {
         disconnect(workAreaChanged_);
         screen_ = &screen;
-        workAreaChanged_ = connect(&screen, &QScreen::availableGeometryChanged, this, &RandomMovement::postpone);
+        cachedWorkArea_ = screen.availableGeometry();
+        workAreaChanged_ = connect(&screen, &QScreen::availableGeometryChanged, this, [this](const QRect& area) {
+            cachedWorkArea_ = area;
+            postpone();
+        });
         blocked_ = true;
     }
     if (!directed && (blocked_ || elapsed > .25)) {
         rules_.resumeAt(window_.pos());
         blocked_ = false;
     }
-    const QRect workArea = screen.availableGeometry();
+    const QRect workArea = cachedWorkArea_.isValid() ? cachedWorkArea_ : screen.availableGeometry();
     const QRectF bounds = movementBounds(window_, workArea);
     MotionSpace space{bounds, window_.size(), std::nullopt};
     if (!directed) {

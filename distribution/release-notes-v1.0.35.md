@@ -1,39 +1,40 @@
 # AuraPet v1.0.35
 
-一次以「稳定退出 + 跨平台可发布」为目标的维护版。桌面宠物现在不会在退出时因为对象析构顺序而崩溃；macOS 与 Windows 两条构建链路都已跑通，Release 同时提供两平台安装包。
+一次面向「极致轻量无感、macOS + Windows 双端原生顺滑体验与本地音色训练/推理全链路打通」的全面重构版。本次 Release 精简整理为三个核心发行包：**macOS 轻装包**、**Windows 轻装包** 与 **Windows GPT-SoVITS v2Pro 全装包**。
 
-## 修复
+## 核心更新与修复
 
-- **退出崩溃根因**：修正 `DesktopPetManager` 成员析构顺序，`PetBlackboard` / `MacWindowLayerCoordinator` 现在先于宠物实例构造、晚于宠物实例销毁，消除历史 `EXC_BAD_ACCESS`。
-- **Windows 编译**：修复 MSVC + Qt 6.7.3 下的多处兼容问题，包括 `speech_audio_win.cpp` 的 `qBound` 重载二义性、`role_package.cpp` / `voice_training.cpp` 的 `QString::arg` 二义性，以及 `random_speech.cpp` 对 `QJsonObject::cbegin/cend` 的调用。
-- **Windows 打包**：CI 打包步骤改用 `QT_ROOT_DIR` 定位 Qt，`windeployqt` 可正常收集运行时与插件；同时把 MSVC 运行库（`vcruntime140` / `vcruntime140_1` / `msvcp140`）打进包内，避免用户机器缺少 VC++ 运行库导致启动失败。
-- **CI 运行器**：GitHub 已于 2026-11-02 退役 `macos-14`，工作流迁移到 `macos-15`；发布工作流只在推送版本标签时触发，避免 main/tag 重复构建。
-- **文档路径**：API Key、数据目录、日志路径统一为实际位置 `~/Library/Application Support/Gif-Pet/Gif-Pet/`（Windows 为 `%LOCALAPPDATA%\Gif-Pet\Gif-Pet\`）。
-- **许可证识别**：MIT 正文与第三方组件声明分离，GitHub 现在正确识别为 MIT License。
+- **表层 / 后端彻底解耦 & 零卡顿渲染**：
+  - 新增后台线程解码器 `PetAnimationPlayer`、后台网络层 `BackgroundNetwork` 与硬件自适应参数配置 `RuntimeProfile`（按本机内存、CPU 核数与屏幕刷新率动态调整缓存上限与拖拽/动画节拍，零写死）。
+  - 角色库改用后台只读 SQLite 异步加载与离主线程动图预览，打开角色库与切换展示不再阻塞桌宠 GIF 动画。
+- **macOS & Windows 三模式窗口层级重构**：
+  - 彻底移除早期 `yieldToOwnDialogs` 降级逻辑，提供 **保持置顶 / 普通窗口 / 活跃窗口下第二层** 三种独立模式：
+    - **保持置顶**：始终浮现最上层，Windows 采用 `WM_MOUSEACTIVATE (MA_NOACTIVATE)`、macOS 采用非激活 `NSPanel`，在桌宠遮挡本应用窗口时点击与拖动绝不强抢或拉起本应用焦点；
+    - **普通窗口**：新点击任何窗口（含 AuraPet 自身窗口）自然覆盖桌宠，点击桌宠即可浮现最上层；
+    - **活跃窗口下第二层**：正常被当前最上层活跃窗口（含本应用对话框）遮挡，不被旧窗口埋没；
+  - 新开任意 AuraPet 窗口自动可靠浮现最前层；角色库点击召唤桌宠如被窗口遮挡会自动侧边露头并弹跳 + 胶囊 Toast 提示。
+- **语音等待反馈 & 防重入**：
+  - 无论是否接入 AI API，双击随机发言、测试语音、固定事件台词在使用本地 TTS 合成时均立即给予点头、呼吸动效与分阶段气泡等待反馈；
+  - 自动发言在途期间（AI 请求 / 录音加载 / 本地 TTS 合成播放）自动忽略重复双击，避免取消前一次请求。
+- **本地音色训练与 TTS 全链路修复**：
+  - 角色卡内置离线台词识别引擎（Whisper）一键下载安装；
+  - GPT-SoVITS v2Pro / v2ProPlus 自动匹配 CUDA 版本、纯 Python `jieba_fast` 兼容层、内置 FFmpeg、代理安全的 NLTK 词典预置、自动补齐 `resampy` 与 `fast_langdetect` 目录，以及 Windows Job Object 子进程树干净回收。
 
-## 下载
+## 下载（三大发行包）
 
-| 文件 | 适用 | 说明 |
+| 文件 | 适用平台 | 说明 |
 | --- | --- | --- |
-| `AuraPet-1.0.35-macOS-arm64-Light.zip` | macOS 15.0+，Apple Silicon | 约 40 MB，主程序 + 系统语音 + 原声播放 |
-| `AuraPet-1.0.35-macOS-arm64-Qwen-Offline.zip` | macOS 15.0+，需要离线高拟真配音 | 约 1.2 GB，内置 Qwen3-TTS GGUF 权重 |
-| `AuraPet-1.0.35-Windows-x64-Light.zip` | Windows 10 / 11 x64 | 约 58 MB，主程序 + 一键安装脚本 |
-| `AuraPet-1.0.35-Kaltsit-RolePack.gifpet` | 可选角色包 | 授权凯尔希·思衡托角色包，约 49 MB |
-| `AuraPet-1.0.35-Cover.png` | 宣传物料 | 1920×1080 发布海报 |
-| `AuraPet-1.0.35-Teaser.mp4` | 宣传物料 | 15 秒 1080p 发布短片，含功能演示与下载二维码 |
+| `AuraPet-1.0.35-macOS-arm64-Light.zip` | macOS 15.0+（Apple Silicon） | **macOS 轻装包**：约 40 MB，主程序 + 系统语音 + 原声播放 + 一键安装脚本 |
+| `AuraPet-1.0.35-Windows-x64-Light.zip` | Windows 10 / 11 x64 | **Windows 轻装包**：约 58 MB，主程序 + MSVC 运行库 + 一键安装脚本（可按需一键安装本地语音） |
+| `AuraPet-1.0.35-Windows-x64-GPTSoVITS-v2Pro.zip` | Windows 10 / 11 x64（推荐 NVIDIA 显卡） | **Windows GPT-SoVITS v2Pro 全装包**：约 1.4 GB，包含 Windows 主程序 + 官方 GPT-SoVITS 源码与完整 v2ProPlus 离线预训练权重（`s1v3`、`s2Gv2ProPlus`、`s2Dv2ProPlus`、`chinese-hubert-base`、`chinese-roberta-wwm-ext-large`、`sv`、`nltk_data`），一键安装免下模型 |
 
 校验值见 `AuraPet-1.0.35-SHA256SUMS.txt`。
 
-## 安装
+## 安装指南
 
-1. 下载对应压缩包并解压。
-2. macOS：双击 `安装 AuraPet.command`，按提示选择安装；Windows：双击 `安装 AuraPet.bat`，输入 `1`。
-3. 首次启动按引导拖入 `.gifpet` 角色包，或拖入任意透明 GIF / PNG。
+1. 下载对应压缩包并完整解压。
+2. **macOS**：双击 `安装 AuraPet.command` 按提示完成安装。
+3. **Windows 轻装包 / GPT-SoVITS v2Pro 全装包**：双击 `安装 AuraPet.bat`，按默认选项 `1` 一键部署（全装包会自动部署离线模型并匹配本机 GPU/CUDA 环境）。
+4. 首次启动可直接拖入 `.gifpet` 角色包或任意透明 GIF / PNG / AVIF。
 
-> macOS 包使用 ad-hoc 签名，未做 Apple 公证。若首次打开被 Gatekeeper 拦截，请右键「打开」，或直接运行安装脚本。最低系统为 macOS 15.0（Apple Silicon），这是因为包内 `libavif` 依赖的 `minos` 为 15.0，而非 CMake 里写的 14.0。
-
-## 已知限制
-
-- Windows 包已由 CI 完整编译、通过回归测试并成功打出 zip，但尚未在真机做安装、启动、托盘与退出验收；如果你遇到问题，欢迎开 Issue 附上系统版本与日志。
-- 应用内更新检查使用匿名 GitHub API，极端情况下会被限流；不影响使用，后续版本会改为 releases/latest 跳转解析。
-- 历史 bundle id 仍为 `com.gifpet.desktop`，数据目录为 `Gif-Pet/Gif-Pet`，暂不做迁移以避免丢失已有角色与聊天记录。
+> macOS 包使用 ad-hoc 签名，首次打开若被 Gatekeeper 拦截，请右键「打开」或直接运行安装脚本。

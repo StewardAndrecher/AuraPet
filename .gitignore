@@ -3,6 +3,7 @@
 /out/
 /dist/
 /cmake-build-*/
+aqtinstall.log
 .DS_Store
 Thumbs.db
 *.user

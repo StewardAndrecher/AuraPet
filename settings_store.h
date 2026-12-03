@@ -2,11 +2,14 @@
 
 #include "pet_flock.h"
 #include "pet_motion_rules.h"
+#include "pet_window.h"
 #include "space_transit.h"
 
 #include <QPoint>
 #include <QSettings>
 #include <QStringList>
+
+#include <optional>
 
 class QJsonValue;
 
@@ -45,6 +48,8 @@ public:
     void setFollowAllSpaces(const QString& role, bool enabled);
     SpaceTransitMode spaceTransitMode() const;
     void setSpaceTransitMode(SpaceTransitMode mode);
+    PetWindowLayerMode layerMode(const QString& role) const;
+    void setLayerMode(const QString& role, PetWindowLayerMode mode);
     bool alwaysOnTop(const QString& role) const;
     void setAlwaysOnTop(const QString& role, bool enabled);
     bool showActivityMeter() const;
@@ -74,4 +79,9 @@ public:
 
 private:
     QSettings settings_;
+    mutable std::optional<bool> primaryScreenOnlyCache_;
+    mutable std::optional<bool> multiPetFlockCache_;
+    mutable std::optional<bool> multiPetAiBanterCache_;
+    mutable std::optional<bool> formationEdgeReflowCache_;
+    mutable std::optional<BehaviorTuning> behaviorTuningCache_;
 };

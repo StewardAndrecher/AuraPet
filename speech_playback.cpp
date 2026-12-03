@@ -45,8 +45,6 @@
 
 namespace {
 const QString enabledKey = QStringLiteral("speech/enabled");
-const QString endpointKey = QStringLiteral("speech/endpoint");
-const QString defaultEndpoint = QStringLiteral("http") + QStringLiteral("://127.0.0.1:17860/v1/audio/speech");
 constexpr int firstAudioMs = 1200;
 constexpr int localFirstAudioMs = 18000;
 constexpr int segmentPauseMs = 230;
@@ -251,7 +249,10 @@ public:
             replies_.remove(reqId);
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const bool ok = reply->error() == QNetworkReply::NoError && status >= 200 && status < 300;
-            const QString errStr = reply->errorString();
+            const QByteArray detailBody = ok ? QByteArray{} : reply->readAll().left(240);
+            const QString errStr = detailBody.isEmpty()
+                ? reply->errorString()
+                : QStringLiteral("%1 %2").arg(reply->errorString(), QString::fromUtf8(detailBody));
             const bool unreachable = !ok && isUnreachableError(reply->error());
             reply->deleteLater();
             onDone(ok, status, errStr, unreachable);
@@ -369,25 +370,6 @@ TtsWorkerRuntime& ttsRuntime()
 QString roleKey(const QString& role, const QString& item)
 {
     return QStringLiteral("speech/roles/") + role + u'/' + item;
-}
-
-QUrl speechUrl(QString address)
-{
-    QUrl url(address.trimmed(), QUrl::StrictMode);
-    if (!url.isValid() || url.host().isEmpty() || !url.userInfo().isEmpty()
-        || url.hasQuery() || url.hasFragment() || (url.scheme() == QStringLiteral("http") && !isLoopback(url))
-        || (url.scheme() != QStringLiteral("http") && url.scheme() != QStringLiteral("https"))) {
-        return {};
-    }
-    if (url.host().compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
-        url.setHost(QStringLiteral("127.0.0.1"));
-    }
-    if (url.path().isEmpty() || url.path() == QStringLiteral("/")) {
-        url.setPath(QStringLiteral("/v1/audio/speech"));
-    } else if (url.path() == QStringLiteral("/v1") || url.path() == QStringLiteral("/v1/")) {
-        url.setPath(QStringLiteral("/v1/audio/speech"));
-    }
-    return url;
 }
 
 qsizetype segmentEnd(const QString& text, bool force, bool finished)
@@ -542,18 +524,45 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
 
     auto* stack = new QStackedWidget(&dialog);
 
+    // Unified local model detection & one-click install/manage row shared by all local TTS backends.
+    const auto addLocalModelRow = [&](QFormLayout* form, QWidget* page, SpeechBackendId backend, QLineEdit* endpointEdit) {
+        auto* rowWidget = new QWidget(page);
+        auto* rowLayout = new QHBoxLayout(rowWidget);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        auto* statusLbl = new QLabel(rowWidget);
+        statusLbl->setObjectName(QStringLiteral("localTtsStatus_%1").arg(static_cast<int>(backend)));
+        auto* manageBtn = new QPushButton(rowWidget);
+        manageBtn->setObjectName(QStringLiteral("localTtsManage_%1").arg(static_cast<int>(backend)));
+        const auto syncRow = [backend, statusLbl, manageBtn] {
+            const LocalTtsInstallInfo info = detectLocalTtsInstallation(backend);
+            statusLbl->setText(info.statusText);
+            manageBtn->setText(info.installed ? QStringLiteral("启动 / 管理本机服务…")
+                                              : QStringLiteral("一键下载安装…"));
+        };
+        syncRow();
+        rowLayout->addWidget(statusLbl, 1);
+        rowLayout->addWidget(manageBtn);
+        form->addRow(QStringLiteral("本机模型与服务"), rowWidget);
+        QObject::connect(manageBtn, &QPushButton::clicked, &dialog, [&, backend, syncRow, endpointEdit] {
+            showLocalTtsManager(backend, dialog, settings_);
+            syncRow();
+            endpointEdit->setText(loadSpeechBackendEndpoint(settings_, backend));
+        });
+    };
+
     // Page 0: Qwen3-TTS local / compatible server
     auto* qwenPage = new QWidget(stack);
     auto* qwenForm = new QFormLayout(qwenPage);
     qwenForm->setContentsMargins(0, 8, 0, 4);
-    auto* qwenEndpoint = new QLineEdit(settings_.value(endpointKey, defaultEndpoint).toString(), qwenPage);
+    auto* qwenEndpoint = new QLineEdit(loadSpeechBackendEndpoint(settings_, SpeechBackendId::QwenLocal), qwenPage);
     qwenEndpoint->setObjectName(QStringLiteral("voiceServiceEndpoint"));
+    addLocalModelRow(qwenForm, qwenPage, SpeechBackendId::QwenLocal, qwenEndpoint);
     const auto zh = roleKey(roleId, QStringLiteral("zh"));
     const auto ja = roleKey(roleId, QStringLiteral("ja"));
     auto* chinese = new QLineEdit(voiceName(roleId, QStringLiteral("zh")), qwenPage);
     auto* japanese = new QLineEdit(voiceName(roleId, QStringLiteral("ja")), qwenPage);
     auto* qwenTip = new QLabel(QStringLiteral(
-        "调用本地语音服务（默认 127.0.0.1:17860），支持流式 PCM 播放；角色已导入语料并识别台词后会自动使用自有音色。"), qwenPage);
+        "调用本地 Qwen3-TTS 语音服务（默认 127.0.0.1:17860），支持流式 PCM 播放；角色已导入语料并识别台词后会自动使用自有音色。"), qwenPage);
     qwenTip->setWordWrap(true);
     qwenTip->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
     qwenForm->addRow(QStringLiteral("语音服务地址"), qwenEndpoint);
@@ -566,30 +575,9 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
     auto* gsvPage = new QWidget(stack);
     auto* gsvForm = new QFormLayout(gsvPage);
     gsvForm->setContentsMargins(0, 8, 0, 4);
-    auto* gsvInstallRow = new QWidget(gsvPage);
-    auto* gsvInstallLayout = new QHBoxLayout(gsvInstallRow);
-    gsvInstallLayout->setContentsMargins(0, 0, 0, 0);
-    auto* gsvLocalStatus = new QLabel(gsvInstallRow);
-    auto* gsvManageBtn = new QPushButton(gsvInstallRow);
-    const auto syncGsvLocalRow = [gsvLocalStatus, gsvManageBtn] {
-        const bool installed = isManagedGptSovitsInstalled();
-        gsvLocalStatus->setText(installed ? QStringLiteral("本机已安装 v2Pro/v2ProPlus")
-                                          : QStringLiteral("本机未安装（可一键下载约 2.2 GB）"));
-        gsvManageBtn->setText(installed ? QStringLiteral("启动 / 管理本机服务…")
-                                        : QStringLiteral("一键下载安装…"));
-    };
-    syncGsvLocalRow();
-    gsvInstallLayout->addWidget(gsvLocalStatus, 1);
-    gsvInstallLayout->addWidget(gsvManageBtn);
-    gsvForm->addRow(QStringLiteral("本机模型与服务"), gsvInstallRow);
-
-    auto* gsvEndpoint = new QLineEdit(loadGptSovitsEndpoint(settings_), gsvPage);
+    auto* gsvEndpoint = new QLineEdit(loadSpeechBackendEndpoint(settings_, SpeechBackendId::GptSovits), gsvPage);
     gsvEndpoint->setPlaceholderText(QStringLiteral("127.0.0.1:9880 或局域网/Tailscale 地址"));
-    QObject::connect(gsvManageBtn, &QPushButton::clicked, &dialog, [&] {
-        showGptSovitsManager(dialog, settings_);
-        syncGsvLocalRow();
-        gsvEndpoint->setText(loadGptSovitsEndpoint(settings_));
-    });
+    addLocalModelRow(gsvForm, gsvPage, SpeechBackendId::GptSovits, gsvEndpoint);
     const QString editLang = language->currentIndex() == 2 ? QStringLiteral("ja") : QStringLiteral("zh");
     const GptSovitsRoleConfig gsvCfg = loadGptSovitsRoleConfig(settings_, roleId, editLang);
 
@@ -650,14 +638,14 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
         const auto selectedBackend = static_cast<SpeechBackendId>(backendPicker->currentData().toInt());
         if (enabled->isChecked()) {
             if (selectedBackend == SpeechBackendId::QwenLocal
-                && (speechUrl(qwenEndpoint->text()).isEmpty()
+                && (normalizeSpeechBackendUrl(SpeechBackendId::QwenLocal, qwenEndpoint->text()).isEmpty()
                     || chinese->text().trimmed().isEmpty() || japanese->text().trimmed().isEmpty())) {
                 QMessageBox::information(&dialog, QStringLiteral("语音设置"),
                                          QStringLiteral("请填写本地语音服务地址及中/日文音色名。远程地址使用 HTTPS，本机可用 HTTP。"));
                 return;
             }
             if (selectedBackend == SpeechBackendId::GptSovits
-                && normalizeGptSovitsBaseUrl(gsvEndpoint->text()).isEmpty()) {
+                && normalizeSpeechBackendUrl(SpeechBackendId::GptSovits, gsvEndpoint->text()).isEmpty()) {
                 QMessageBox::information(&dialog, QStringLiteral("语音设置"),
                                          QStringLiteral("请填写有效的 GPT-SoVITS api_v2 地址（本机/局域网可用 HTTP，公网请用 HTTPS）。"));
                 return;
@@ -666,7 +654,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
 
         settings_.setValue(enabledKey, enabled->isChecked());
         saveSpeechBackend(settings_, selectedBackend);
-        settings_.setValue(endpointKey, qwenEndpoint->text().trimmed());
+        saveSpeechBackendEndpoint(settings_, SpeechBackendId::QwenLocal, qwenEndpoint->text());
         for (const auto& entry : {qMakePair(zh, chinese->text().trimmed()), qMakePair(ja, japanese->text().trimmed())}) {
             if (entry.second == roleVoiceAlias(roleId, entry.first.section(u'/', -1))) {
                 settings_.remove(entry.first);
@@ -674,7 +662,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
                 settings_.setValue(entry.first, entry.second);
             }
         }
-        saveGptSovitsEndpoint(settings_, gsvEndpoint->text());
+        saveSpeechBackendEndpoint(settings_, SpeechBackendId::GptSovits, gsvEndpoint->text());
         const QString saveLang = language->currentIndex() == 2 ? QStringLiteral("ja") : QStringLiteral("zh");
         GptSovitsRoleConfig updatedGsv;
         updatedGsv.refAudioPath = gsvRefPath->text().trimmed();
@@ -708,11 +696,7 @@ bool SpeechPlayback::available() const
     if (backend == SpeechBackendId::SystemVoice) {
         return true;
     }
-    if (backend == SpeechBackendId::GptSovits) {
-        const QUrl base = normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_));
-        return !base.isEmpty() && !ttsCooldown().inCooldown(base);
-    }
-    const QUrl base = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
+    const QUrl base = normalizeSpeechBackendUrl(backend, loadSpeechBackendEndpoint(settings_, backend));
     return !base.isEmpty() && !ttsCooldown().inCooldown(base);
 }
 
@@ -741,7 +725,8 @@ void SpeechPlayback::setPackagedVoiceFiles(const QString& roleId, const QMap<QSt
 
 QString SpeechPlayback::voiceName(const QString& roleId, const QString& language) const
 {
-    const auto endpoint = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
+    const auto endpoint = normalizeSpeechBackendUrl(
+        SpeechBackendId::QwenLocal, loadSpeechBackendEndpoint(settings_, SpeechBackendId::QwenLocal));
     const bool localDefault = (endpoint.host() == QStringLiteral("127.0.0.1") || endpoint.host() == QStringLiteral("localhost"))
         && endpoint.port() == 17860;
     if (roleId == packagedRole_ && packagedVoices_.contains(language) && localDefault) {
@@ -763,11 +748,7 @@ void SpeechPlayback::begin(const QString& roleId)
     if (available()) {
         activeBackend_ = loadSpeechBackend(settings_);
         usingSystem_ = (activeBackend_ == SpeechBackendId::SystemVoice);
-        if (activeBackend_ == SpeechBackendId::GptSovits) {
-            url_ = normalizeGptSovitsBaseUrl(loadGptSovitsEndpoint(settings_));
-        } else {
-            url_ = speechUrl(settings_.value(endpointKey, defaultEndpoint).toString());
-        }
+        url_ = normalizeSpeechBackendUrl(activeBackend_, loadSpeechBackendEndpoint(settings_, activeBackend_));
         chineseVoice_ = voiceName(roleId, QStringLiteral("zh"));
         japaneseVoice_ = voiceName(roleId, QStringLiteral("ja"));
         const int language = settings_.value(roleKey(roleId, QStringLiteral("language")), 0).toInt();

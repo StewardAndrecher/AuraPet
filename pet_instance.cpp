@@ -92,7 +92,10 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
       chatOverlay_(window_, chat_, &voice_)
 {
     window_.setPrimaryOnly(manager_.stored().primaryScreenOnly());
-    window_.layoutChanged = [this] { saveState(); };
+    stateSaveTimer_.setSingleShot(true);
+    stateSaveTimer_.setInterval(800);
+    connect(&stateSaveTimer_, &QTimer::timeout, this, [this] { saveState(false); });
+    window_.layoutChanged = [this] { scheduleSaveState(); };
     window_.draggedBy = [this](const QPoint& delta) {
         manager_.onFormationMemberDragged(roleId_, delta);
     };
@@ -111,7 +114,7 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
     connect(&chatOverlay_, &PetChatOverlay::activityChanged, &window_,
             [this](bool active) {
                 chatActivity_ = active;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
                 manager_.windowLayers().setPetInteracting(window_, active);
 #endif
             });
@@ -130,6 +133,7 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
             });
     connect(&chat_, &ChatSession::replyFinished, &window_,
             [this](const QString& text, const QString& error) {
+                pendingDoubleClickSpeech_ = false;
                 if (pendingBanterCallback_) {
                     auto cb = std::exchange(pendingBanterCallback_, {});
                     cb(error.isEmpty() ? text : QString{});
@@ -146,6 +150,9 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
     connect(&chatOverlay_, &PetChatOverlay::activityChanged, &movement_, &RandomMovement::setSuspended);
     connect(&chatOverlay_, &PetChatOverlay::activityMeterVisibilityChanged, &activityMeter_, &ActivityMeter::setRevealed);
     window_.dragStateChanged = [this](bool dragging) {
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+        manager_.windowLayers().setPetDragging(window_, dragging);
+#endif
         chatOverlay_.setDragging(dragging);
         activityMeter_.setSuppressed(dragging);
         if (!dragging) {
@@ -168,30 +175,40 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 #endif
         companionEvents_.interacted(QDateTime::currentDateTime());
         manager_.recordInteraction();
-        chat_.setRole(roleId_);
+        chat_.setRole(roleId_, false, roleName_);
         chatOverlay_.focusInput();
     };
 
     connect(&chat_, &ChatSession::proactiveFailed, &window_, [this] {
+        const bool userTriggered = std::exchange(pendingDoubleClickSpeech_, false);
         if (!manager_.focus().quiet() && window_.isVisible()) {
-            playRandomSpeechFromShareAsync(cachedShareMeta_);
+            if (!playRandomSpeechFromShareAsync(cachedShareMeta_, userTriggered) && userTriggered) {
+                window_.playBounce();
+            }
         }
     });
 
     window_.doubleClickRequested = [this] {
-        if (manager_.focus().quiet()) {
+        if (manager_.focus().quiet() || roleId_.isEmpty() || isSpeechRequestInFlight()) {
             return;
         }
         companionEvents_.interacted(QDateTime::currentDateTime());
         manager_.recordInteraction();
         chatOverlay_.releaseInputFocus();
-        chat_.setRole(roleId_);
+        chat_.setRole(roleId_, false, roleName_);
         playEventAction(companionEvents_.binding(CompanionEvent::DoubleClick));
-        if (chat_.busy() || roleId_.isEmpty()) {
-            return;
+        const bool aiEnabled = randomSpeechConfig(cachedShareMeta_.behavior).withAi;
+        if (aiEnabled) {
+            pendingDoubleClickSpeech_ = true;
+            chatOverlay_.expectInteractiveSpeech();
+            if (chat_.speak()) {
+                return;
+            }
+            pendingDoubleClickSpeech_ = false;
+            chatOverlay_.expectInteractiveSpeech(false);
         }
-        if (!randomSpeechConfig(cachedShareMeta_.behavior).withAi || !chat_.speak()) {
-            playRandomSpeechFromShareAsync(cachedShareMeta_);
+        if (!playRandomSpeechFromShareAsync(cachedShareMeta_, true)) {
+            window_.playBounce();
         }
     };
 
@@ -206,7 +223,7 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 PetInstance::~PetInstance()
 {
     manager_.blackboard().removeSlot(roleId_);
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     manager_.windowLayers().unregisterPet(window_);
 #endif
     saveState();
@@ -293,31 +310,9 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
 
     chatOverlay_.reset();
     syncChatFeedbackPreferences();
-    chat_.setRole(roleId_, true);
+    chat_.setRole(roleId_, true, roleName_);
     voice_.setPackagedVoices(roleId_, share.voices, share.card.value(QStringLiteral("voice")).toObject());
-    if (!share.voices.isEmpty() && manager_.library().available()) {
-        const QDir refCacheDir(QFileInfo(manager_.library().databasePath()).dir().filePath(QStringLiteral("voice-cache/refs")));
-        if (QDir().mkpath(refCacheDir.absolutePath())) {
-            QMap<QString, QString> refFiles;
-            QString recErr;
-            for (auto it = share.voices.constBegin(); it != share.voices.constEnd(); ++it) {
-                const QString relPath = it.value().toObject().value(QStringLiteral("ref_audio")).toString();
-                if (relPath.isEmpty()) continue;
-                const QString dstPath = refCacheDir.filePath(roleId_ + u'-' + it.key() + QStringLiteral(".wav"));
-                const QByteArray wav = manager_.library().roleRecording(roleId_, relPath, recErr);
-                if (!wav.isEmpty()) {
-                    QFile out(dstPath);
-                    if (out.size() != wav.size() && out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                        out.write(wav);
-                    }
-                    if (QFileInfo::exists(dstPath)) {
-                        refFiles.insert(it.key(), dstPath);
-                    }
-                }
-            }
-            voice_.setPackagedVoiceFiles(roleId_, refFiles);
-        }
-    }
+    extractPackagedVoiceRefsAsync(share.voices);
 
     activityMeter_.setAsset(*asset);
     window_.setVisualSizeNormalization(manager_.normalizeVisualSize(), manager_.targetVisualSizePx());
@@ -334,13 +329,13 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
     syncQuietMode();
 
     followAllSpaces_ = manager_.stored().followAllSpaces(roleId_);
-    alwaysOnTop_ = manager_.stored().alwaysOnTop(roleId_);
-    window_.setAlwaysOnTop(alwaysOnTop_);
+    layerMode_ = manager_.stored().layerMode(roleId_);
+    window_.setLayerMode(layerMode_);
 
     const bool passThrough = manager_.stored().clickThrough(roleId_);
     window_.setClickThrough(passThrough);
     if (quickControls_) {
-        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop_, passThrough);
+        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop(), passThrough);
     }
 
     saveState();
@@ -348,7 +343,9 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
         window_.show();
     }
 #ifdef Q_OS_MACOS
-    manager_.windowLayers().registerPet(window_, followAllSpaces_, alwaysOnTop_);
+    manager_.windowLayers().registerPet(window_, followAllSpaces_, layerMode_);
+#elif defined(Q_OS_WIN)
+    manager_.windowLayers().registerPet(window_, layerMode_);
 #endif
     return true;
 }
@@ -395,31 +392,9 @@ void PetInstance::refreshFromLibrary(bool reloadIdleAsset)
     companionEvents_.setRole(roleId_, roleBehavior_, QDateTime::currentDateTime());
 
     syncChatFeedbackPreferences();
-    chat_.setRole(roleId_, true);
+    chat_.setRole(roleId_, true, roleName_);
     voice_.setPackagedVoices(roleId_, share.voices, share.card.value(QStringLiteral("voice")).toObject());
-    if (!share.voices.isEmpty() && manager_.library().available()) {
-        const QDir refCacheDir(QFileInfo(manager_.library().databasePath()).dir().filePath(QStringLiteral("voice-cache/refs")));
-        if (QDir().mkpath(refCacheDir.absolutePath())) {
-            QMap<QString, QString> refFiles;
-            QString recErr;
-            for (auto it = share.voices.constBegin(); it != share.voices.constEnd(); ++it) {
-                const QString relPath = it.value().toObject().value(QStringLiteral("ref_audio")).toString();
-                if (relPath.isEmpty()) continue;
-                const QString dstPath = refCacheDir.filePath(roleId_ + u'-' + it.key() + QStringLiteral(".wav"));
-                const QByteArray wav = manager_.library().roleRecording(roleId_, relPath, recErr);
-                if (!wav.isEmpty()) {
-                    QFile out(dstPath);
-                    if (out.size() != wav.size() && out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                        out.write(wav);
-                    }
-                    if (QFileInfo::exists(dstPath)) {
-                        refFiles.insert(it.key(), dstPath);
-                    }
-                }
-            }
-            voice_.setPackagedVoiceFiles(roleId_, refFiles);
-        }
-    }
+    extractPackagedVoiceRefsAsync(share.voices);
 
     if (reloadIdleAsset) {
         QString assetErr;
@@ -439,8 +414,68 @@ void PetInstance::refreshFromLibrary(bool reloadIdleAsset)
     }
 }
 
+void PetInstance::extractPackagedVoiceRefsAsync(const QJsonObject& voices)
+{
+    if (voices.isEmpty() || !manager_.library().available()) {
+        return;
+    }
+    const QString dbPath = manager_.library().databasePath();
+    if (dbPath.isEmpty() || dbPath == QStringLiteral(":memory:")) {
+        return;
+    }
+    const quint64 gen = ++voiceRefGen_;
+    const QString roleId = roleId_;
+    const QPointer<PetInstance> guard(this);
+    (void)QtConcurrent::run([guard, gen, dbPath, roleId, voices]() {
+        const QDir refCacheDir(QFileInfo(dbPath).dir().filePath(QStringLiteral("voice-cache/refs")));
+        if (!QDir().mkpath(refCacheDir.absolutePath())) {
+            return;
+        }
+        RoleLibrary worker;
+        QString err;
+        if (!worker.openReadOnly(dbPath, err)) {
+            return;
+        }
+        QMap<QString, QString> refFiles;
+        for (auto it = voices.constBegin(); it != voices.constEnd(); ++it) {
+            const QString relPath = it.value().toObject().value(QStringLiteral("ref_audio")).toString();
+            if (relPath.isEmpty()) {
+                continue;
+            }
+            const QString dstPath = refCacheDir.filePath(roleId + u'-' + it.key() + QStringLiteral(".wav"));
+            const QByteArray wav = worker.roleRecording(roleId, relPath, err);
+            if (!wav.isEmpty()) {
+                QFile out(dstPath);
+                if (out.size() != wav.size() && out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    out.write(wav);
+                }
+                if (QFileInfo::exists(dstPath)) {
+                    refFiles.insert(it.key(), dstPath);
+                }
+            }
+        }
+        if (refFiles.isEmpty()) {
+            return;
+        }
+        QMetaObject::invokeMethod(qApp, [guard, gen, roleId, refFiles = std::move(refFiles)]() mutable {
+            if (!guard || guard->voiceRefGen_ != gen || guard->roleId_ != roleId) {
+                return;
+            }
+            guard->voice_.setPackagedVoiceFiles(roleId, refFiles);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void PetInstance::scheduleSaveState()
+{
+    if (!roleId_.isEmpty()) {
+        stateSaveTimer_.start();
+    }
+}
+
 void PetInstance::saveState(bool force)
 {
+    stateSaveTimer_.stop();
     if (roleId_.isEmpty()) {
         return;
     }
@@ -500,7 +535,7 @@ void PetInstance::moveToDisplay(const QScreen* screen)
 
 bool PetInstance::clickThrough() const
 {
-    return window_.windowFlags().testFlag(Qt::WindowTransparentForInput);
+    return window_.clickThrough();
 }
 
 void PetInstance::setClickThrough(bool enabled)
@@ -508,10 +543,12 @@ void PetInstance::setClickThrough(bool enabled)
     window_.setClickThrough(enabled);
     manager_.stored().setClickThrough(roleId_, enabled);
     if (quickControls_) {
-        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop_, enabled);
+        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop(), enabled);
     }
 #ifdef Q_OS_MACOS
-    manager_.windowLayers().updatePetPolicy(window_, followAllSpaces_, alwaysOnTop_);
+    manager_.windowLayers().updatePetPolicy(window_, followAllSpaces_, layerMode_);
+#elif defined(Q_OS_WIN)
+    manager_.windowLayers().updatePetPolicy(window_, layerMode_);
 #endif
 }
 
@@ -525,10 +562,10 @@ void PetInstance::setFollowAllSpaces(bool enabled)
     }
 #endif
     if (quickControls_) {
-        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop_, clickThrough());
+        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop(), clickThrough());
     }
 #ifdef Q_OS_MACOS
-    manager_.windowLayers().updatePetPolicy(window_, followAllSpaces_, alwaysOnTop_);
+    manager_.windowLayers().updatePetPolicy(window_, followAllSpaces_, layerMode_);
 #endif
 }
 
@@ -606,19 +643,27 @@ void PetInstance::tickSpaceTransit()
 
 void PetInstance::setAlwaysOnTop(bool enabled)
 {
-    alwaysOnTop_ = enabled;
-    manager_.stored().setAlwaysOnTop(roleId_, enabled);
+    setLayerMode(enabled ? PetWindowLayerMode::AlwaysOnTop : PetWindowLayerMode::Normal);
+}
+
+void PetInstance::setLayerMode(PetWindowLayerMode mode)
+{
+    layerMode_ = mode;
+    manager_.stored().setLayerMode(roleId_, mode);
     if (quickControls_) {
-        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop_, clickThrough());
+        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop(), clickThrough());
     }
-    if (topLayerRadio_ && secondLayerRadio_) {
-        topLayerRadio_->setChecked(enabled);
-        secondLayerRadio_->setChecked(!enabled);
+    if (topLayerRadio_ && normalLayerRadio_ && secondLayerRadio_) {
+        topLayerRadio_->setChecked(mode == PetWindowLayerMode::AlwaysOnTop);
+        normalLayerRadio_->setChecked(mode == PetWindowLayerMode::Normal);
+        secondLayerRadio_->setChecked(mode == PetWindowLayerMode::SecondLayer);
     }
 #ifdef Q_OS_MACOS
-    manager_.windowLayers().updatePetPolicy(window_, followAllSpaces_, alwaysOnTop_);
+    manager_.windowLayers().updatePetPolicy(window_, followAllSpaces_, layerMode_);
+#elif defined(Q_OS_WIN)
+    manager_.windowLayers().updatePetPolicy(window_, layerMode_);
 #else
-    window_.setAlwaysOnTop(enabled);
+    window_.setLayerMode(mode);
 #endif
 }
 
@@ -633,7 +678,7 @@ void PetInstance::setRoaming(bool enabled)
     movement_.setEnabled(enabled && !lockedInPlace_ && !formationHold_);
     manager_.stored().setRoaming(roleId_, enabled);
     if (quickControls_) {
-        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop_, clickThrough());
+        quickControls_->sync(roaming_, followAllSpaces_, alwaysOnTop(), clickThrough());
     }
 }
 
@@ -657,7 +702,6 @@ void PetInstance::setLockedInPlace(bool locked, bool speakFeedback)
     }
     lockedInPlace_ = locked;
     manager_.stored().native().setValue(QStringLiteral("pet/roles/%1/lockedInPlace").arg(roleId_), locked);
-    manager_.stored().native().sync();
     manager_.setLastInteractedRole(roleId_);
     if (locked) {
         movement_.cancelDestination();
@@ -814,7 +858,7 @@ bool PetInstance::startAiBanter(const QString& promptHint, std::function<void(co
     if (!window_.isVisible() || manager_.focus().quiet() || isBusyOrSpeaking() || roleId_.isEmpty()) {
         return false;
     }
-    chat_.setRole(roleId_);
+    chat_.setRole(roleId_, false, roleName_);
     pendingBanterCallback_ = std::move(onFinished);
     if (!chat_.speakBanter(promptHint)) {
         pendingBanterCallback_ = {};
@@ -915,16 +959,24 @@ void PetInstance::scheduleNextProactive(const QDateTime& now)
     nextProactiveAt_ = now.addSecs(delay);
 }
 
-void PetInstance::playRandomSpeechFromShareAsync(const RoleShare& share)
+bool PetInstance::isSpeechRequestInFlight() const
 {
+    return chat_.busy() || voice_.busy() || chatOverlay_.isWaitingReply() || speechLoadInFlight_;
+}
+
+bool PetInstance::playRandomSpeechFromShareAsync(const RoleShare& share, bool userTriggered)
+{
+    if (isSpeechRequestInFlight() || manager_.focus().quiet() || !window_.isVisible()) {
+        return false;
+    }
     auto choices = randomSpeechChoices(share);
-    if (choices.isEmpty() || manager_.focus().quiet() || !window_.isVisible()) {
-        return;
+    if (choices.isEmpty()) {
+        return false;
     }
     const auto firstPick = speechDraw_.take(roleId_, choices);
     if (firstPick.recording.isEmpty()) {
-        chatOverlay_.sayRandom(firstPick.text);
-        return;
+        chatOverlay_.sayRandom(firstPick.text, {}, userTriggered);
+        return true;
     }
     const QString dbPath = manager_.library().databasePath();
     if (dbPath.isEmpty() || dbPath == QStringLiteral(":memory:")) {
@@ -932,74 +984,79 @@ void PetInstance::playRandomSpeechFromShareAsync(const RoleShare& share)
         auto pick = firstPick;
         while (!choices.isEmpty()) {
             if (pick.recording.isEmpty()) {
-                chatOverlay_.sayRandom(pick.text);
-                return;
+                chatOverlay_.sayRandom(pick.text, {}, userTriggered);
+                return true;
             }
             const auto audio = manager_.library().roleRecording(roleId_, pick.recording, err);
             if (!audio.isEmpty() && recordingDigest(audio) == pick.digest) {
-                chatOverlay_.sayRandom(pick.text, audio);
-                return;
+                chatOverlay_.sayRandom(pick.text, audio, userTriggered);
+                return true;
             }
             choices.removeIf([&](const RandomSpeechChoice& item) { return item.id == pick.id; });
             if (!choices.isEmpty()) {
                 pick = speechDraw_.take(roleId_, choices);
             }
         }
-        return;
+        return false;
     }
 
+    speechLoadInFlight_ = true;
     const quint64 gen = ++speechLoadGen_;
     const QString roleId = roleId_;
     const QPointer<PetInstance> guard(this);
-    (void)QtConcurrent::run([guard, gen, dbPath, roleId, firstPick, choices]() mutable {
-        RoleLibrary worker;
-        QString err;
-        if (!worker.openReadOnly(dbPath, err)) {
-            return;
-        }
+    (void)QtConcurrent::run([guard, gen, dbPath, roleId, firstPick, choices, userTriggered]() mutable {
         QString chosenText;
         QByteArray chosenAudio;
-        auto tryChoice = [&](const RandomSpeechChoice& c) -> bool {
-            if (c.recording.isEmpty()) {
-                chosenText = c.text;
-                return true;
-            }
-            const QByteArray audio = worker.roleRecording(roleId, c.recording, err);
-            if (!audio.isEmpty() && recordingDigest(audio) == c.digest) {
-                chosenText = c.text;
-                chosenAudio = audio;
-                return true;
-            }
-            return false;
-        };
-        bool matched = tryChoice(firstPick);
-        if (!matched) {
-            for (const auto& item : choices) {
-                if (item.id == firstPick.id) continue;
-                if (tryChoice(item)) {
-                    matched = true;
-                    break;
+        bool matched = false;
+        RoleLibrary worker;
+        QString err;
+        if (worker.openReadOnly(dbPath, err)) {
+            auto tryChoice = [&](const RandomSpeechChoice& c) -> bool {
+                if (c.recording.isEmpty()) {
+                    chosenText = c.text;
+                    return true;
+                }
+                const QByteArray audio = worker.roleRecording(roleId, c.recording, err);
+                if (!audio.isEmpty() && recordingDigest(audio) == c.digest) {
+                    chosenText = c.text;
+                    chosenAudio = audio;
+                    return true;
+                }
+                return false;
+            };
+            matched = tryChoice(firstPick);
+            if (!matched) {
+                for (const auto& item : choices) {
+                    if (item.id == firstPick.id) continue;
+                    if (tryChoice(item)) {
+                        matched = true;
+                        break;
+                    }
                 }
             }
         }
-        if (!matched) {
-            return;
-        }
-        QMetaObject::invokeMethod(qApp, [guard, gen, chosenText = std::move(chosenText), chosenAudio = std::move(chosenAudio)]() mutable {
-            if (!guard || guard->speechLoadGen_ != gen || guard->manager_.focus().quiet() || !guard->window_.isVisible()) {
+        QMetaObject::invokeMethod(qApp, [guard, gen, userTriggered, matched, chosenText = std::move(chosenText), chosenAudio = std::move(chosenAudio)]() mutable {
+            if (!guard) {
                 return;
             }
-            guard->chatOverlay_.sayRandom(chosenText, chosenAudio);
+            if (guard->speechLoadGen_ == gen) {
+                guard->speechLoadInFlight_ = false;
+            }
+            if (!matched || guard->speechLoadGen_ != gen || guard->manager_.focus().quiet() || !guard->window_.isVisible()) {
+                return;
+            }
+            guard->chatOverlay_.sayRandom(chosenText, chosenAudio, userTriggered);
         }, Qt::QueuedConnection);
     });
+    return true;
 }
 
 bool PetInstance::triggerProactiveSpeech(const QDateTime& now)
 {
-    if (roleId_.isEmpty() || chat_.busy() || manager_.focus().quiet()) {
+    if (roleId_.isEmpty() || isSpeechRequestInFlight() || manager_.focus().quiet()) {
         return false;
     }
-    chat_.setRole(roleId_);
+    chat_.setRole(roleId_, false, roleName_);
     bool spoke = false;
     if (randomSpeechConfig(cachedShareMeta_.behavior).withAi && chat_.speak()) {
         spoke = true;
@@ -1032,7 +1089,7 @@ void PetInstance::useTreat(PetTreat treat)
             activityMeter_.flash(target == CompanionMode::Play ? Feedback::Raise : Feedback::Lower);
             runEvent(target == CompanionMode::Play ? CompanionEvent::HighKibble : CompanionEvent::SlowKibble);
         }
-        saveState();
+        scheduleSaveState();
         return;
     }
 
@@ -1055,7 +1112,7 @@ void PetInstance::useTreat(PetTreat treat)
     } else {
         activityMeter_.flash(Feedback::Neutral);
     }
-    saveState();
+    scheduleSaveState();
 }
 
 bool PetInstance::playRoleAction(ActionSlot slot, bool explainMissing, std::function<void()> onMissing)
@@ -1125,7 +1182,7 @@ bool PetInstance::playRoleAction(ActionSlot slot, bool explainMissing, std::func
             }
             guard->cachedActions_.insert(slotKey, *prepared);
             guard->window_.playAction(makePlayableAsset(std::move(*prepared)), slot == ActionSlot::Sleepy ? 2200 : 1200);
-            if (!guard->manager_.isDesktopHidden()) {
+            if (!guard->manager_.isDesktopHidden() && guard->manager_.findPet(guard->roleId_) == guard.data()) {
                 guard->window_.show();
             }
         }, Qt::QueuedConnection);
@@ -1258,7 +1315,7 @@ void PetInstance::openActionsDialog()
         return;
     }
     QScopedValueRollback<bool> guard(editingActions_, true);
-    if (editRoleActions(manager_.library(), roleId_, manager_.builtInPath(), &window_)) {
+    if (editRoleActions(manager_.library(), roleId_, manager_.builtInPath(), nullptr)) {
         refreshFromLibrary(true);
     }
 }
@@ -1266,7 +1323,7 @@ void PetInstance::openActionsDialog()
 void PetInstance::resizePet(int scalePercent)
 {
     window_.setScalePercent(scalePercent);
-    saveState();
+    scheduleSaveState();
 }
 
 void PetInstance::configureVoice()
@@ -1291,7 +1348,7 @@ void PetInstance::openChatHistory()
     }
     QScopedValueRollback<bool> opening(historyOpen_, true);
     chatOverlay_.closeInput();
-    chat_.setRole(roleId_);
+    chat_.setRole(roleId_, false, roleName_);
     showRoleChatHistory(chat_, manager_.library(), manager_.stored().native(), &window_);
 }
 
@@ -1307,7 +1364,7 @@ void PetInstance::updateMenuState()
                                manager_.petIndex(roleId_) + 1, static_cast<int>(manager_.petCount()));
     }
     if (quickControls_) {
-        quickControls_->sync(roaming(), followAllSpaces_, alwaysOnTop_, clickThrough());
+        quickControls_->sync(roaming(), followAllSpaces_, alwaysOnTop(), clickThrough());
     }
     if (lockInPlaceAction_) {
         const QString hint = loadPetKeybinding(manager_.stored().native(), PetActionId::ToggleLockInPlace).displayText();
@@ -1356,9 +1413,10 @@ void PetInstance::updateMenuState()
     if (resetZoomAction_) {
         resetZoomAction_->setEnabled(window_.scalePercent() != 100);
     }
-    if (topLayerRadio_ && secondLayerRadio_) {
-        topLayerRadio_->setChecked(alwaysOnTop_);
-        secondLayerRadio_->setChecked(!alwaysOnTop_);
+    if (topLayerRadio_ && normalLayerRadio_ && secondLayerRadio_) {
+        topLayerRadio_->setChecked(layerMode_ == PetWindowLayerMode::AlwaysOnTop);
+        normalLayerRadio_->setChecked(layerMode_ == PetWindowLayerMode::Normal);
+        secondLayerRadio_->setChecked(layerMode_ == PetWindowLayerMode::SecondLayer);
     }
     if (primaryDisplayAction_ && currentDisplayAction_) {
         const bool primary = manager_.stored().primaryScreenOnly();
@@ -1556,14 +1614,24 @@ void PetInstance::buildContextMenu()
     auto* layerTitle = appearanceMenu->addAction(QStringLiteral("窗口浮现层级"));
     layerTitle->setEnabled(false);
     auto* layerGroup = new QActionGroup(appearanceMenu);
-    topLayerRadio_ = appearanceMenu->addAction(QStringLiteral("保持浮现在最上层"));
-    secondLayerRadio_ = appearanceMenu->addAction(QStringLiteral("活跃窗口下第二层（不被旧窗口掩盖）"));
-    for (auto* act : {topLayerRadio_, secondLayerRadio_}) {
+    topLayerRadio_ = appearanceMenu->addAction(QStringLiteral("保持置顶（始终浮现在最上层）"));
+    topLayerRadio_->setToolTip(QStringLiteral("始终浮现在所有窗口上方；在遮挡本应用窗口时点击或拖动桌宠不会强抢本应用焦点"));
+    normalLayerRadio_ = appearanceMenu->addAction(QStringLiteral("普通窗口（可被新窗口覆盖，点击即置前）"));
+    normalLayerRadio_->setToolTip(QStringLiteral("作为普通桌面窗口，会被新点击的任何窗口（含本应用窗口）覆盖，点击桌宠可浮现最上层"));
+    secondLayerRadio_ = appearanceMenu->addAction(QStringLiteral("活跃窗口下第二层（正常被最上层窗口遮挡）"));
+    secondLayerRadio_->setToolTip(QStringLiteral("自动保持在当前最上层活跃窗口正下方，不被旧窗口持续掩盖"));
+    for (auto* act : {topLayerRadio_, normalLayerRadio_, secondLayerRadio_}) {
         act->setCheckable(true);
         layerGroup->addAction(act);
     }
     connect(layerGroup, &QActionGroup::triggered, &window_, [this](QAction* selected) {
-        setAlwaysOnTop(selected == topLayerRadio_);
+        if (selected == topLayerRadio_) {
+            setLayerMode(PetWindowLayerMode::AlwaysOnTop);
+        } else if (selected == normalLayerRadio_) {
+            setLayerMode(PetWindowLayerMode::Normal);
+        } else {
+            setLayerMode(PetWindowLayerMode::SecondLayer);
+        }
     });
 
     appearanceMenu->addSeparator();
@@ -1695,11 +1763,27 @@ void PetInstance::populateSubmenu(QMenu& sub)
     followAct->setToolTip(QStringLiteral("切换桌面时从较近一侧跃入新桌面并停靠在近端"));
     connect(followAct, &QAction::toggled, &window_, [this](bool on) { setFollowAllSpaces(on); });
 
-    auto* topAct = sub.addAction(QStringLiteral("保持在最上层"));
-    topAct->setCheckable(true);
-    topAct->setChecked(alwaysOnTop_);
-    topAct->setToolTip(QStringLiteral("关闭时处于活跃窗口下第二层，不被旧窗口持续掩盖"));
-    connect(topAct, &QAction::toggled, &window_, [this](bool on) { setAlwaysOnTop(on); });
+    auto* layerSub = sub.addMenu(QStringLiteral("窗口浮现层级"));
+    auto* subLayerGroup = new QActionGroup(layerSub);
+    auto* subTop = layerSub->addAction(QStringLiteral("保持置顶（始终浮现在最上层）"));
+    auto* subNormal = layerSub->addAction(QStringLiteral("普通窗口（点击即置前，可被覆盖）"));
+    auto* subSecond = layerSub->addAction(QStringLiteral("活跃窗口下第二层"));
+    for (auto* act : {subTop, subNormal, subSecond}) {
+        act->setCheckable(true);
+        subLayerGroup->addAction(act);
+    }
+    subTop->setChecked(layerMode_ == PetWindowLayerMode::AlwaysOnTop);
+    subNormal->setChecked(layerMode_ == PetWindowLayerMode::Normal);
+    subSecond->setChecked(layerMode_ == PetWindowLayerMode::SecondLayer);
+    connect(subLayerGroup, &QActionGroup::triggered, &window_, [this, subTop, subNormal](QAction* selected) {
+        if (selected == subTop) {
+            setLayerMode(PetWindowLayerMode::AlwaysOnTop);
+        } else if (selected == subNormal) {
+            setLayerMode(PetWindowLayerMode::Normal);
+        } else {
+            setLayerMode(PetWindowLayerMode::SecondLayer);
+        }
+    });
 
     auto* scaleSub = sub.addMenu(QStringLiteral("缩放大小"));
     auto* zoomIn = scaleSub->addAction(QStringLiteral("放大桌宠 (+10%)"));

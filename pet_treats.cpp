@@ -673,6 +673,9 @@ void TreatCard::setLoaded(std::optional<PetTreat> treat)
 
 void TreatCard::setCompanionState(CompanionMode userMode, EffectiveRhythm effectiveRhythm, const QString& overrideTag)
 {
+    if (themeInitialized_ && userMode_ == userMode && effectiveRhythm_ == effectiveRhythm && overrideTag_ == overrideTag) {
+        return;
+    }
     userMode_ = userMode;
     effectiveRhythm_ = effectiveRhythm;
     overrideTag_ = overrideTag;
@@ -789,8 +792,11 @@ void TreatEffect::syncPosition()
         return;
     }
     const QRect work = screen->availableGeometry();
-    move(qBound(work.left(), proposed.x(), qMax(work.left(), work.right() + 1 - width())),
-         qBound(work.top(), proposed.y(), qMax(work.top(), work.bottom() + 1 - height())));
+    const QPoint nextPos(qBound(work.left(), proposed.x(), qMax(work.left(), work.right() + 1 - width())),
+                         qBound(work.top(), proposed.y(), qMax(work.top(), work.bottom() + 1 - height())));
+    if (pos() != nextPos) {
+        move(nextPos);
+    }
 }
 
 bool TreatEffect::eventFilter(QObject* watched, QEvent* event)

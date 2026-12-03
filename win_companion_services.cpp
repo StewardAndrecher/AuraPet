@@ -121,7 +121,10 @@ ForegroundContext queryForegroundContext()
             wchar_t cls[64] = {};
             GetClassNameW(fg, cls, 64);
             const QString className = QString::fromWCharArray(cls);
-            if (className != QLatin1String("Progman") && className != QLatin1String("WorkerW")) {
+            if (className != QLatin1String("Progman") && className != QLatin1String("WorkerW")
+                && className != QLatin1String("Shell_TrayWnd")
+                && className != QLatin1String("Shell_SecondaryTrayWnd")
+                && className != QLatin1String("NotifyIconOverflowWindow")) {
                 RECT wr{};
                 MONITORINFO mi{};
                 mi.cbSize = sizeof(mi);

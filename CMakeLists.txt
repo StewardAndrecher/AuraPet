@@ -38,6 +38,10 @@ qt_add_executable(gif_pet
     app_diagnostics.h
     app_updater.cpp
     app_updater.h
+    background_network.cpp
+    background_network.h
+    runtime_profile.cpp
+    runtime_profile.h
     desktop_application.cpp
     desktop_application.h
     desktop_pet_manager.cpp
@@ -64,6 +68,8 @@ qt_add_executable(gif_pet
     pet_import_controller.h
     pet_asset.cpp
     pet_asset.h
+    pet_animation_player.cpp
+    pet_animation_player.h
     pet_window.cpp
     pet_window.h
     pet_tether.cpp
@@ -139,6 +145,7 @@ qt_add_executable(gif_pet
     speech_text.cpp
     voice_service_dialog.h
     voice_service_dialog.cpp
+    voice/voice_scripts.qrc
     global_hotkeys.h
     mac_companion_services.h
 )
@@ -191,12 +198,15 @@ if(APPLE)
         speech_audio.mm
         chat_credentials.mm
         "${AURAPET_ICON}"
+        voice/server.py
+        voice/metal_backend.py
+        voice/setup_qwen.py
         voice/train_role.py
         voice/train_gptsovits.py
         voice/setup_gptsovits.py
         voice/transcribe_role.py
     )
-    set_source_files_properties(voice/train_role.py voice/train_gptsovits.py voice/setup_gptsovits.py voice/transcribe_role.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/voice)
+    set_source_files_properties(voice/server.py voice/metal_backend.py voice/setup_qwen.py voice/train_role.py voice/train_gptsovits.py voice/setup_gptsovits.py voice/transcribe_role.py PROPERTIES MACOSX_PACKAGE_LOCATION Resources/voice)
     set_source_files_properties("${AURAPET_ICON}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     set_target_properties(gif_pet PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED TRUE)
     set_source_files_properties(mac_window_layer.mm background_removal.mm gif_background.mm frame_sequence.mm chat_credentials.mm speech_audio.mm
@@ -213,13 +223,19 @@ else()
         win_companion_services.cpp
     )
     if(WIN32)
-        target_link_libraries(gif_pet PRIVATE winmm crypt32 user32 shell32 advapi32)
+        target_sources(gif_pet PRIVATE
+            win_window_layer.h
+            win_window_layer.cpp
+        )
+        target_link_libraries(gif_pet PRIVATE winmm crypt32 user32 shell32 advapi32 dwmapi)
+        target_compile_definitions(gif_pet PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         set_target_properties(gif_pet PROPERTIES WIN32_EXECUTABLE TRUE)
     endif()
 endif()
 
 set_target_properties(gif_pet PROPERTIES
     AUTOMOC ON
+    AUTORCC ON
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/AuraPetInfo.plist.in"
     MACOSX_BUNDLE_BUNDLE_NAME "AuraPet"
@@ -238,18 +254,20 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     qt_add_executable(aurapet_regressions
-        tests/regressions.cpp app_diagnostics.cpp app_diagnostics.h app_updater.cpp app_updater.h desktop_application.cpp desktop_application.h
-        pet_asset.cpp role_library.cpp role_memory.cpp role_share.cpp role_actions.cpp
-        role_package.cpp companion_events.cpp random_speech.cpp space_transit.cpp space_transit.h
+        tests/regressions.cpp app_diagnostics.cpp app_diagnostics.h app_updater.cpp app_updater.h
+        background_network.cpp background_network.h runtime_profile.cpp runtime_profile.h desktop_application.cpp desktop_application.h
+        pet_asset.cpp pet_animation_player.cpp pet_animation_player.h role_library.cpp role_memory.cpp role_share.cpp role_actions.cpp
+        role_package.cpp companion_events.cpp focus_session.cpp focus_session.h random_speech.cpp space_transit.cpp space_transit.h
         pet_motion_rules.cpp pet_motion_rules.h
         pet_flock.cpp pet_flock.h pet_keybindings.cpp pet_keybindings.h
         chat_session.cpp chat_stream.cpp chat_summary.cpp
         settings_store.cpp speech_bubble.cpp speech_playback.cpp speech_playback.h voice_backends.cpp voice_backends.h speech_text.cpp
-        voice_service_dialog.cpp voice_service_dialog.h
+        pet_chat_overlay.cpp pet_chat_overlay.h
+        voice_service_dialog.cpp voice_service_dialog.h voice/voice_scripts.qrc
         pet_window.cpp role_library_dialog.cpp role_package_dialog.cpp role_card_editor.cpp
         voice_training.cpp random_speech_dialog.cpp action_editor.cpp
     )
-    set_target_properties(aurapet_regressions PROPERTIES AUTOMOC ON)
+    set_target_properties(aurapet_regressions PROPERTIES AUTOMOC ON AUTORCC ON)
     target_include_directories(aurapet_regressions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(aurapet_regressions PRIVATE cxx_std_17)
     target_compile_definitions(aurapet_regressions PRIVATE AURAPET_VERSION="${PROJECT_VERSION}" AURAPET_RELEASE_ASSETS=1)
@@ -276,7 +294,12 @@ if(BUILD_TESTING)
             speech_audio_win.cpp
         )
         if(WIN32)
-            target_link_libraries(aurapet_regressions PRIVATE winmm crypt32 user32 shell32 advapi32)
+            target_sources(aurapet_regressions PRIVATE
+                win_window_layer.h
+                win_window_layer.cpp
+            )
+            target_link_libraries(aurapet_regressions PRIVATE winmm crypt32 user32 shell32 advapi32 dwmapi)
+            target_compile_definitions(aurapet_regressions PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         endif()
     endif()
     add_test(NAME aurapet_regressions COMMAND aurapet_regressions)

@@ -46,10 +46,18 @@ public:
     QString transcriptionRoleId() const { return asrRoleId_; }
     QString transcriptionOutput() const { return asrOutput_; }
 
+    bool isLocalAsrEngineInstalled(AsrEngine engine,
+                                   const QString& whisperModel = QStringLiteral("large-v3-turbo")) const;
+    bool startAsrInstall(const QString& roleId, const AsrConfig& config, QString& error);
+    void cancelAsrInstall();
+    bool installingAsr() const;
+    AsrEngine installingAsrEngine() const { return asrInstallEngine_; }
+
 signals:
     void changed();
     void trainingFinished(bool ok, const QString& roleId, TrainingBackendId backend, const QString& jobFolder);
     void transcriptionFinished(bool ok, const QString& roleId, const QString& resultPath);
+    void asrInstallFinished(bool ok, AsrEngine engine);
 
 private:
     void readOutput();
@@ -68,6 +76,8 @@ private:
     QString asrResultPath_;
     QProcess asrProcess_;
     bool asrStopping_ = false;
+    bool asrInstallMode_ = false;
+    AsrEngine asrInstallEngine_ = AsrEngine::SenseVoiceOnnx;
 };
 
 #include <functional>

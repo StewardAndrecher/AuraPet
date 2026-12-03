@@ -448,7 +448,7 @@ void PetFormationController::onMemberDragFinished(const QString& roleId)
     }
     if (PetInstance* dragged = manager_.findPet(roleId)) {
         anchor_ = dragged->window().visualAnchorGlobal() - offsets_.value(roleId);
-        dragged->saveState(true);
+        dragged->scheduleSaveState();
     }
     if (draggedRoleId_ == roleId) {
         draggedRoleId_.clear();
@@ -537,7 +537,7 @@ void PetFormationController::tickFollow()
             anyPending = true;
         } else {
             st.active = false;
-            pet->saveState(true);
+            pet->scheduleSaveState();
         }
     }
 

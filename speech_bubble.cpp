@@ -99,6 +99,7 @@ void SpeechBubble::beginReply()
     scrollAnimation_.stop();
     scrollOffset_ = scrollTarget_ = 0;
     preferredWidth_ = preferredHeight_ = 0;
+    measureDirty_ = true;
     side_ = Side::Above;
 }
 
@@ -110,6 +111,7 @@ void SpeechBubble::setThinking(bool active, const QString& cueText)
     }
     thinking_ = active;
     thinkingCue_ = active ? trimmedCue : QString{};
+    measureDirty_ = true;
     if (active) {
         message_.clear();
         paragraphs_.clear();
@@ -149,6 +151,7 @@ void SpeechBubble::setMessage(const QString& text)
     paragraphs_ = normalized.split(u'\n');
     preview_->width = narrowPreview_->width = 0;
     displayed_ = nullptr;
+    measureDirty_ = true;
 }
 
 void SpeechBubble::scrollTo(qreal offset)
@@ -191,45 +194,59 @@ void SpeechBubble::place(const QRect& workArea, const QRect& pet, const QRect& o
     const QRect area = insetArea.isValid() ? insetArea : workArea;
     const int capWidth = qMax(1, qMin(420, qRound(area.width() * .45)));
     const int capHeight = qMax(1, qMin(260, qRound(area.height() * .35)));
-    const QFontMetricsF metrics(font());
 
-    int width = 0;
-    int height = 0;
-    int minRegionW = minWidth;
-    int minRegionH = topInset + bottomInset + qCeil(metrics.height());
+    if (measureDirty_ || cachedMeasureCapW_ != capWidth || cachedMeasureCapH_ != capHeight) {
+        const QFontMetricsF metrics(font());
+        int width = 0;
+        int height = 0;
+        int minRegionW = minWidth;
+        int minRegionH = topInset + bottomInset + qCeil(metrics.height());
 
-    if (thinking_) {
-        if (thinkingCue_.isEmpty()) {
-            width = thinkingCapsuleWidth;
-            height = thinkingCapsuleHeight;
-            minRegionW = thinkingCapsuleWidth;
-            minRegionH = thinkingCapsuleHeight;
-        } else {
-            QFont cueFont = font();
-            cueFont.setPointSizeF(qMax(10.0, cueFont.pointSizeF() - 0.5));
-            const QFontMetricsF cueMetrics(cueFont);
-            const int dotsSpace = 28;
-            width = qMin(capWidth, qMax(128, qCeil(cueMetrics.horizontalAdvance(thinkingCue_)) + dotsSpace + 2 * 24));
-            height = qMax(thinkingCapsuleHeight, topInset + qCeil(cueMetrics.height()) + bottomInset - 4);
-            minRegionW = qMin(minWidth, width);
-            minRegionH = height;
-        }
-        displayed_ = nullptr;
-    } else {
-        width = qMin(capWidth, qMax(minWidth, preferredWidth_));
-        for (const auto& paragraph : paragraphs_) {
-            if (width == capWidth) {
-                break;
+        if (thinking_) {
+            if (thinkingCue_.isEmpty()) {
+                width = thinkingCapsuleWidth;
+                height = thinkingCapsuleHeight;
+                minRegionW = thinkingCapsuleWidth;
+                minRegionH = thinkingCapsuleHeight;
+            } else {
+                QFont cueFont = font();
+                cueFont.setPointSizeF(qMax(10.0, cueFont.pointSizeF() - 0.5));
+                const QFontMetricsF cueMetrics(cueFont);
+                const int dotsSpace = 28;
+                width = qMin(capWidth, qMax(128, qCeil(cueMetrics.horizontalAdvance(thinkingCue_)) + dotsSpace + 2 * 24));
+                height = qMax(thinkingCapsuleHeight, topInset + qCeil(cueMetrics.height()) + bottomInset - 4);
+                minRegionW = qMin(minWidth, width);
+                minRegionH = height;
             }
-            width = qMax(width, qMin(capWidth, qCeil(metrics.horizontalAdvance(paragraph)) + 2 * horizontalInset + 2));
+            displayed_ = nullptr;
+        } else {
+            width = qMin(capWidth, qMax(minWidth, preferredWidth_));
+            for (const auto& paragraph : paragraphs_) {
+                if (width == capWidth) {
+                    break;
+                }
+                width = qMax(width, qMin(capWidth, qCeil(metrics.horizontalAdvance(paragraph)) + 2 * horizontalInset + 2));
+            }
+            preferredWidth_ = width;
+            const auto textWidth = [](int w) { return qMax(1, w - 2 * horizontalInset); };
+            preview_->layout(paragraphs_, font(), textWidth(width));
+            const int naturalHeight = topInset + preview_->textHeight + bottomInset;
+            height = qMin(capHeight, qMax(preferredHeight_, naturalHeight));
+            preferredHeight_ = height;
         }
-        preferredWidth_ = width;
-        const auto textWidth = [](int w) { return qMax(1, w - 2 * horizontalInset); };
-        preview_->layout(paragraphs_, font(), textWidth(width));
-        const int naturalHeight = topInset + preview_->textHeight + bottomInset;
-        height = qMin(capHeight, qMax(preferredHeight_, naturalHeight));
-        preferredHeight_ = height;
+        cachedMeasureCapW_ = capWidth;
+        cachedMeasureCapH_ = capHeight;
+        cachedNaturalWidth_ = width;
+        cachedNaturalHeight_ = height;
+        cachedMinRegionW_ = minRegionW;
+        cachedMinRegionH_ = minRegionH;
+        measureDirty_ = false;
     }
+
+    const int width = cachedNaturalWidth_;
+    const int height = cachedNaturalHeight_;
+    const int minRegionW = cachedMinRegionW_;
+    const int minRegionH = cachedMinRegionH_;
 
     struct Region { Side side; QRect room; };
     const std::array regions{
@@ -250,15 +267,21 @@ void SpeechBubble::place(const QRect& workArea, const QRect& pet, const QRect& o
             bestCoverage = coverage;
         }
     }
+    const Side prevSide = side_;
     const QRect room = choice ? choice->room : area;
     side_ = choice ? choice->side : Side::Above;
     const QSize size(qMin(width, room.width()), qMin(height, room.height()));
+    bool contentChanged = false;
     if (!thinking_) {
         const auto textWidth = [](int w) { return qMax(1, w - 2 * horizontalInset); };
+        const Preview* prevDisplayed = displayed_;
         displayed_ = preview_.get();
         if (size.width() != width) {
             narrowPreview_->layout(paragraphs_, font(), textWidth(size.width()));
             displayed_ = narrowPreview_.get();
+        }
+        if (displayed_ != prevDisplayed) {
+            contentChanged = true;
         }
         const int viewportHeight = qMax(0, size.height() - topInset - bottomInset);
         scrollTo(qMax(0, displayed_->textHeight - viewportHeight));
@@ -271,9 +294,18 @@ void SpeechBubble::place(const QRect& workArea, const QRect& pet, const QRect& o
     case Side::Below: position.setY(room.top()); break;
     }
     position = positionIn(room, size, position);
-    tailAnchor_ = pet.center() - position;
-    setGeometry(QRect(position, size));
-    update();
+    const QPoint nextTailAnchor = pet.center() - position;
+    const bool sizeChanged = (size != this->size());
+    const bool visualsChanged = sizeChanged || contentChanged || (side_ != prevSide) || (tailAnchor_ != nextTailAnchor);
+    tailAnchor_ = nextTailAnchor;
+    if (sizeChanged) {
+        setGeometry(QRect(position, size));
+    } else if (pos() != position) {
+        move(position);
+    }
+    if (visualsChanged) {
+        update();
+    }
 }
 
 void SpeechBubble::placeWithTransitOffset(const QRect& workArea, const QRect& landingPetRect, const QPoint& liveOffset)
@@ -296,23 +328,28 @@ void SpeechBubble::paintEvent(QPaintEvent*)
     if (body.isEmpty()) {
         return;
     }
-    QPainterPath cloud;
-    if (compactCapsule) {
-        cloud.addRoundedRect(body, body.height() / 2.0, body.height() / 2.0);
-    } else {
-        cloud.addRoundedRect(body, 18, 18);
-        const auto addLobe = [&](qreal center, qreal radius, qreal top) {
-            QPainterPath lobe;
-            lobe.addEllipse(QRectF(width() * center - radius, top, radius * 2, 23));
-            cloud = cloud.united(lobe);
-        };
-        addLobe(.22, 18, 5);
-        addLobe(.48, 22, 2);
-        addLobe(.75, 17, 6);
+    if (cachedCloudPath_.isEmpty() || cachedCloudSize_ != size() || cachedCloudCompact_ != compactCapsule) {
+        QPainterPath cloud;
+        if (compactCapsule) {
+            cloud.addRoundedRect(body, body.height() / 2.0, body.height() / 2.0);
+        } else {
+            cloud.addRoundedRect(body, 18, 18);
+            const auto addLobe = [&](qreal center, qreal radius, qreal top) {
+                QPainterPath lobe;
+                lobe.addEllipse(QRectF(width() * center - radius, top, radius * 2, 23));
+                cloud = cloud.united(lobe);
+            };
+            addLobe(.22, 18, 5);
+            addLobe(.48, 22, 2);
+            addLobe(.75, 17, 6);
+        }
+        cachedCloudPath_ = std::move(cloud);
+        cachedCloudSize_ = size();
+        cachedCloudCompact_ = compactCapsule;
     }
     painter.setPen(QPen(QColor(214, 216, 223), 1));
     painter.setBrush(Qt::white);
-    painter.drawPath(cloud);
+    painter.drawPath(cachedCloudPath_);
 
     QPointF root;
     QPointF outward;

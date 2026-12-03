@@ -2,8 +2,13 @@
 
 #include <QBuffer>
 #include <QElapsedTimer>
+#include <QMetaObject>
 #include <QMutex>
+#include <QMutexLocker>
+#include <QObject>
+#include <QPointer>
 #include <QProcess>
+#include <QThread>
 #include <QtEndian>
 
 #include <atomic>
@@ -13,6 +18,9 @@
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <mmsystem.h>
@@ -27,66 +35,65 @@ struct WaveChunk {
     qint64 frames = 0;
 };
 
-class WinPcmOutput : public PcmOutput {
+// Dedicated serial audio thread worker so waveOutOpen/waveOutReset/waveOutClose
+// never stall the foreground GUI/GIF animation thread on Windows audio drivers.
+class WinPcmWorker : public QObject {
 public:
-    bool append(const QByteArray& samples) override
+    explicit WinPcmWorker(std::shared_ptr<std::atomic<qint64>> played,
+                          std::shared_ptr<std::atomic<uint64_t>> generation,
+                          std::shared_ptr<std::atomic<bool>> failed)
+        : played_(std::move(played)), generation_(std::move(generation)), failed_(std::move(failed))
     {
-        if (samples.isEmpty()) {
-            return true;
+    }
+
+    ~WinPcmWorker() override
+    {
+        closeDevice();
+    }
+
+    void enqueueSamples(uint64_t gen, QByteArray samples)
+    {
+        if (generation_->load(std::memory_order_acquire) != gen || samples.isEmpty()) {
+            return;
         }
         const qint64 frameCount = samples.size() / 2;
         if (frameCount <= 0) {
-            return true;
+            return;
         }
-        QMutexLocker lock(&mutex_);
         if (!handle_ && !openDevice()) {
-            return false;
+            failed_->store(true, std::memory_order_release);
+            return;
         }
-        reapFinishedLocked();
+        reapFinished();
 
         auto chunk = std::make_unique<WaveChunk>();
-        chunk->data = samples;
+        chunk->data = std::move(samples);
         chunk->frames = frameCount;
         chunk->header.lpData = chunk->data.data();
         chunk->header.dwBufferLength = static_cast<DWORD>(chunk->data.size());
         chunk->header.dwUser = reinterpret_cast<DWORD_PTR>(this);
 
         if (waveOutPrepareHeader(handle_, &chunk->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-            return false;
+            return;
         }
         if (waveOutWrite(handle_, &chunk->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
             waveOutUnprepareHeader(handle_, &chunk->header, sizeof(WAVEHDR));
-            return false;
+            return;
         }
         pending_.push_back(std::move(chunk));
-        return true;
     }
 
-    qint64 playedFrames() const override
+    void pollPlayed()
     {
-        QMutexLocker lock(&mutex_);
-        const_cast<WinPcmOutput*>(this)->reapFinishedLocked();
-        return played_.load(std::memory_order_relaxed);
+        reapFinished();
     }
 
-    void reset() override
+    void resetDevice(uint64_t targetGen)
     {
-        QMutexLocker lock(&mutex_);
-        if (handle_) {
-            waveOutReset(handle_);
-            for (auto& chunk : pending_) {
-                if (chunk->header.dwFlags & WHDR_PREPARED) {
-                    waveOutUnprepareHeader(handle_, &chunk->header, sizeof(WAVEHDR));
-                }
-            }
-            pending_.clear();
-            waveOutClose(handle_);
-            handle_ = nullptr;
-        }
-        played_.store(0, std::memory_order_relaxed);
+        Q_UNUSED(targetGen);
+        closeDevice();
+        played_->store(0, std::memory_order_relaxed);
     }
-
-    ~WinPcmOutput() override { reset(); }
 
 private:
     bool openDevice()
@@ -101,7 +108,7 @@ private:
         return waveOutOpen(&handle_, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR;
     }
 
-    void reapFinishedLocked()
+    void reapFinished()
     {
         while (!pending_.empty() && (pending_.front()->header.dwFlags & WHDR_DONE)) {
             auto chunk = std::move(pending_.front());
@@ -109,14 +116,97 @@ private:
             if (handle_ && (chunk->header.dwFlags & WHDR_PREPARED)) {
                 waveOutUnprepareHeader(handle_, &chunk->header, sizeof(WAVEHDR));
             }
-            played_.fetch_add(chunk->frames, std::memory_order_relaxed);
+            played_->fetch_add(chunk->frames, std::memory_order_relaxed);
         }
     }
 
-    mutable QMutex mutex_;
+    void closeDevice()
+    {
+        if (handle_) {
+            waveOutReset(handle_);
+            for (auto& chunk : pending_) {
+                if (chunk->header.dwFlags & WHDR_PREPARED) {
+                    waveOutUnprepareHeader(handle_, &chunk->header, sizeof(WAVEHDR));
+                }
+            }
+            pending_.clear();
+            waveOutClose(handle_);
+            handle_ = nullptr;
+        }
+    }
+
     HWAVEOUT handle_ = nullptr;
     std::deque<std::unique_ptr<WaveChunk>> pending_;
-    std::atomic<qint64> played_{0};
+    std::shared_ptr<std::atomic<qint64>> played_;
+    std::shared_ptr<std::atomic<uint64_t>> generation_;
+    std::shared_ptr<std::atomic<bool>> failed_;
+};
+
+class WinPcmOutput : public PcmOutput {
+public:
+    WinPcmOutput()
+        : thread_(std::make_unique<QThread>()),
+          worker_(new WinPcmWorker(played_, generation_, failed_))
+    {
+        thread_->setObjectName(QStringLiteral("AuraPetWinPcm"));
+        worker_->moveToThread(thread_.get());
+        QObject::connect(thread_.get(), &QThread::finished, worker_, &QObject::deleteLater);
+        thread_->start();
+    }
+
+    bool append(const QByteArray& samples) override
+    {
+        if (failed_->load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (samples.isEmpty()) {
+            return true;
+        }
+        const uint64_t gen = generation_->load(std::memory_order_acquire);
+        QMetaObject::invokeMethod(worker_, [w = worker_, gen, data = samples]() mutable {
+            w->enqueueSamples(gen, std::move(data));
+        }, Qt::QueuedConnection);
+        return true;
+    }
+
+    qint64 playedFrames() const override
+    {
+        if (worker_ && thread_ && thread_->isRunning()) {
+            QMetaObject::invokeMethod(worker_, [w = worker_] { w->pollPlayed(); }, Qt::QueuedConnection);
+        }
+        return played_->load(std::memory_order_relaxed);
+    }
+
+    void reset() override
+    {
+        const uint64_t nextGen = generation_->fetch_add(1, std::memory_order_acq_rel) + 1;
+        played_->store(0, std::memory_order_relaxed);
+        failed_->store(false, std::memory_order_release);
+        if (worker_ && thread_ && thread_->isRunning()) {
+            QMetaObject::invokeMethod(worker_, [w = worker_, nextGen] {
+                w->resetDevice(nextGen);
+            }, Qt::QueuedConnection);
+        }
+    }
+
+    ~WinPcmOutput() override
+    {
+        generation_->fetch_add(1, std::memory_order_acq_rel);
+        if (thread_ && thread_->isRunning()) {
+            QMetaObject::invokeMethod(worker_, [w = worker_] {
+                w->resetDevice(0);
+            }, Qt::BlockingQueuedConnection);
+            thread_->quit();
+            thread_->wait(1500);
+        }
+    }
+
+private:
+    std::shared_ptr<std::atomic<qint64>> played_ = std::make_shared<std::atomic<qint64>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> generation_ = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<bool>> failed_ = std::make_shared<std::atomic<bool>>(false);
+    std::unique_ptr<QThread> thread_;
+    WinPcmWorker* worker_ = nullptr;
 };
 
 class WinRecordingOutput : public RecordingOutput {
@@ -182,7 +272,7 @@ public:
     void reset() override
     {
         if (playing_) {
-            PlaySoundA(nullptr, nullptr, 0);
+            PlaySoundA(nullptr, nullptr, SND_ASYNC);
             playing_ = false;
         }
         buffer_.clear();
@@ -198,6 +288,7 @@ private:
     bool playing_ = false;
 };
 
+// 100% asynchronous non-blocking Windows System.Speech wrapper (never blocks UI with waitForStarted/waitForFinished).
 class WinSystemSpeech : public SystemSpeechOutput {
 public:
     bool speak(const QString& text, const QString& language) override
@@ -217,24 +308,37 @@ public:
             "$t = [Console]::In.ReadToEnd();"
             "$s.Speak($t);").arg(culture);
 
-        process_ = std::make_unique<QProcess>();
-        process_->start(QStringLiteral("powershell.exe"),
-                        {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
-                         QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"),
-                         QStringLiteral("-Command"), script});
-        if (!process_->waitForStarted(1500)) {
-            process_.reset();
-            return false;
-        }
-        process_->write(text.toUtf8());
-        process_->closeWriteChannel();
+        auto* proc = new QProcess;
+        process_ = proc;
+        activeFlag_->store(true, std::memory_order_release);
+        const QByteArray payload = text.toUtf8();
+        const auto flagPtr = activeFlag_;
+
+        QObject::connect(proc, &QProcess::started, proc, [proc, payload] {
+            proc->write(payload);
+            proc->closeWriteChannel();
+        });
+        QObject::connect(proc, &QProcess::errorOccurred, proc, [proc, flagPtr](QProcess::ProcessError) {
+            flagPtr->store(false, std::memory_order_release);
+            proc->deleteLater();
+        });
+        QObject::connect(proc, &QProcess::finished, proc, [proc, flagPtr](int, QProcess::ExitStatus) {
+            flagPtr->store(false, std::memory_order_release);
+            proc->deleteLater();
+        });
+
+        proc->start(QStringLiteral("powershell.exe"),
+                    {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
+                     QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"),
+                     QStringLiteral("-Command"), script});
         clock_.start();
         return true;
     }
 
     bool active() const override
     {
-        return process_ && process_->state() != QProcess::NotRunning;
+        return activeFlag_->load(std::memory_order_acquire)
+            && process_ && process_->state() != QProcess::NotRunning;
     }
 
     std::optional<Range> spokenRange() const override
@@ -249,21 +353,28 @@ public:
 
     void reset() override
     {
+        activeFlag_->store(false, std::memory_order_release);
         if (process_) {
-            if (process_->state() != QProcess::NotRunning) {
-                process_->kill();
-                process_->waitForFinished(500);
+            QProcess* proc = process_.data();
+            process_.clear();
+            if (proc->state() != QProcess::NotRunning) {
+                proc->kill();
+            } else {
+                proc->deleteLater();
             }
-            process_.reset();
         }
         textLength_ = 0;
         estimatedMs_ = 0;
     }
 
-    ~WinSystemSpeech() override { reset(); }
+    ~WinSystemSpeech() override
+    {
+        reset();
+    }
 
 private:
-    std::unique_ptr<QProcess> process_;
+    QPointer<QProcess> process_;
+    std::shared_ptr<std::atomic<bool>> activeFlag_ = std::make_shared<std::atomic<bool>>(false);
     QElapsedTimer clock_;
     qsizetype textLength_ = 0;
     qint64 estimatedMs_ = 0;

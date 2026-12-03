@@ -1,4 +1,5 @@
 #include "chat_session.h"
+#include "background_network.h"
 #include "chat_credentials.h"
 #include "chat_stream.h"
 #include "chat_summary.h"
@@ -13,7 +14,6 @@
 #include <QJsonObject>
 #include <QMetaObject>
 #include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QPointer>
 #include <QSettings>
 #include <QtConcurrentRun>
@@ -80,22 +80,6 @@ std::optional<ChatProvider> configuredProvider(const QSettings& settings, QStrin
         }
     }
     return provider;
-}
-
-QNetworkReply* postChat(QNetworkAccessManager& network, const ChatProvider& provider,
-                        const QJsonArray& messages, bool stream)
-{
-    QNetworkRequest request(provider.url);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setRawHeader("Accept", stream ? "text/event-stream" : "application/json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    request.setTransferTimeout(60000);
-    if (!provider.key.isEmpty()) {
-        request.setRawHeader("Authorization", "Bearer " + provider.key.toUtf8());
-    }
-    const QJsonObject body{{QStringLiteral("model"), provider.model}, {QStringLiteral("stream"), stream},
-                          {QStringLiteral("messages"), messages}};
-    return network.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
 }
 
 QJsonArray requestMessages(const QList<ChatMessage>& history, const QString& roleName, const QString& text,
@@ -202,9 +186,12 @@ ChatSession::~ChatSession()
     flushPendingWrites(2000);
 }
 
-void ChatSession::setRole(const QString& roleId, bool reload)
+void ChatSession::setRole(const QString& roleId, bool reload, const QString& knownRoleName)
 {
     if (roleId_ == roleId && !reload) {
+        if (!knownRoleName.isEmpty()) {
+            roleName_ = knownRoleName;
+        }
         return;
     }
     if (roleId_ != roleId || reload) {
@@ -212,6 +199,10 @@ void ChatSession::setRole(const QString& roleId, bool reload)
         roleId_ = roleId;
         summaryAttempt_.invalidate();
         setSummaryStatus({});
+    }
+    if (!knownRoleName.isEmpty()) {
+        roleName_ = knownRoleName;
+        return;
     }
     roleName_ = roleId_ == RoleLibrary::builtInId() ? RoleLibrary::builtInName() : QStringLiteral("桌宠");
     if (roleId_ != RoleLibrary::builtInId() && library_.available()) {
@@ -261,10 +252,12 @@ bool ChatSession::speakBanter(const QString& promptHint)
 void ChatSession::setProactiveEnabled(bool enabled)
 {
     proactiveEnabled_ = enabled;
-    if (!enabled && (preparing_ || active_) && proactiveReply_) {
+    if (!enabled && (preparing_ || activeRequestId_ != 0) && proactiveReply_) {
         ++requestGen_;
         preparing_ = false;
-        cancelRequest(active_);
+        if (const quint64 id = std::exchange(activeRequestId_, 0)) {
+            BackgroundNetwork::cancel(id);
+        }
         proactiveReply_ = false;
         emit replyFinished({}, {});
     }
@@ -272,24 +265,23 @@ void ChatSession::setProactiveEnabled(bool enabled)
 
 void ChatSession::stop()
 {
-    if (preparing_ || retryTimer_.isActive()) {
+    if (preparing_ || retryTimer_.isActive() || activeRequestId_ != 0) {
         ++requestGen_;
         preparing_ = false;
         retryTimer_.stop();
+        if (const quint64 id = std::exchange(activeRequestId_, 0)) {
+            BackgroundNetwork::cancel(id);
+        }
         stopped_ = true;
         proactiveReply_ = false;
         emit replyFinished({}, QStringLiteral("已停止生成。"));
         return;
     }
-    if (active_) {
-        stopped_ = true;
-        active_->abort();
-    }
 }
 
 bool ChatSession::clearHistory(QString& error)
 {
-    const bool hadReply = active_ || preparing_ || retryTimer_.isActive();
+    const bool hadReply = activeRequestId_ != 0 || preparing_ || retryTimer_.isActive();
     cancelRequests();
     if (hadReply) {
         emit replyFinished({}, {});
@@ -433,59 +425,72 @@ void ChatSession::startPreparedRequest(const QUrl& url, const QString& key, cons
                                        const QString& prompt, bool proactive, bool privateSession,
                                        const QString& traceId, int attempt)
 {
-    QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setRawHeader("Accept", "text/event-stream");
-    request.setRawHeader("X-Request-Id", traceId.toUtf8());
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    request.setTransferTimeout(60000);
+    BackgroundNetwork::HeaderList headers{
+        {"Content-Type", "application/json"},
+        {"Accept", "text/event-stream"},
+        {"X-Request-Id", traceId.toUtf8()},
+    };
     if (!key.isEmpty()) {
-        request.setRawHeader("Authorization", "Bearer " + key.toUtf8());
+        headers.append({"Authorization", "Bearer " + key.toUtf8()});
     }
-    auto* reply = network_.post(request, payload);
-    active_ = reply;
+    const bool isLocal = url.host() == QLatin1String("localhost") || QHostAddress(url.host()).isLoopback();
     const quint64 gen = requestGen_;
     const auto started = std::make_shared<QElapsedTimer>();
     started->start();
     const auto state = std::make_shared<LiveReply>();
-    const auto consume = [this, reply, state] {
-        if (!reply->isOpen() || state->oversized) {
+    const QPointer<ChatSession> guard(this);
+
+    auto onChunk = [guard, gen, state, prompt, proactive, privateSession](const QByteArray& bytes, int code, const QByteArray& contentType) {
+        if (!guard || guard->requestGen_ != gen || state->oversized || bytes.isEmpty()) {
             return;
         }
-        const auto bytes = reply->readAll();
-        if (bytes.isEmpty()) {
-            return;
-        }
-        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (!state->streaming && code >= 200 && code < 300) {
-            state->streaming = reply->rawHeader("Content-Type").toLower().contains("text/event-stream");
+            state->streaming = contentType.toLower().contains("text/event-stream");
         }
         if (state->streaming) {
             const auto fragment = state->stream.feed(bytes);
             state->text += fragment;
             state->oversized = state->text.size() > 32000;
             if (!state->oversized && !fragment.isEmpty()) {
-                emit replyUpdated(state->text);
+                emit guard->replyUpdated(state->text);
             }
         } else {
             state->json += bytes;
             state->oversized = state->json.size() > 1024 * 1024;
         }
-        if ((state->oversized || !state->stream.error().isEmpty()) && !reply->isFinished()) {
-            reply->abort();
+        if (state->oversized || !state->stream.error().isEmpty()) {
+            const quint64 id = std::exchange(guard->activeRequestId_, 0);
+            if (id != 0) {
+                BackgroundNetwork::cancel(id);
+            }
+            const QString failMsg = state->oversized
+                ? QStringLiteral("接口回复超过了本次会话的长度限制。")
+                : state->stream.error();
+            const bool useLocalSpeech = proactive && !guard->stopped_;
+            guard->proactiveReply_ = false;
+            guard->finishReply(prompt, {}, failMsg, proactive, privateSession);
+            if (useLocalSpeech) {
+                emit guard->proactiveFailed();
+            }
         }
     };
-    connect(reply, &QNetworkReply::readyRead, this, consume);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, state, started, url, key, payload, prompt, proactive, privateSession, traceId, attempt, gen, consume] {
-        consume();
-        active_ = nullptr;
+
+    auto onFinished = [guard, gen, state, started, url, key, payload, prompt, proactive, privateSession, traceId, attempt](
+                          const BackgroundNetwork::HttpResponse& resp) {
+        if (!guard || guard->requestGen_ != gen) {
+            return;
+        }
+        guard->activeRequestId_ = 0;
         const qint64 elapsedMs = started->elapsed();
-        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QNetworkReply::NetworkError netErr = reply->error();
+        const int code = resp.statusCode;
+        const QNetworkReply::NetworkError netErr = resp.networkError;
+        if (resp.oversized) {
+            state->oversized = true;
+        }
         QString failure;
         AuraErrorCode errCode = AuraErrorCode::Ok;
         bool retryable = false;
-        if (stopped_) {
+        if (guard->stopped_) {
             errCode = AuraErrorCode::Cancelled;
             failure = QStringLiteral("已停止生成。");
         } else if (state->oversized) {
@@ -500,7 +505,7 @@ void ChatSession::startPreparedRequest(const QUrl& url, const QString& key, cons
             errCode = AuraErrorCode::ParseFailed;
             failure = state->stream.error();
         } else if (netErr != QNetworkReply::NoError) {
-            const auto info = AppDiagnostics::classifyHttpError(code, netErr, reply->errorString());
+            const auto info = AppDiagnostics::classifyHttpError(code, netErr, resp.errorString);
             errCode = info.code;
             failure = info.userMessage;
             retryable = info.retryable;
@@ -530,45 +535,48 @@ void ChatSession::startPreparedRequest(const QUrl& url, const QString& key, cons
                 failure = QStringLiteral("接口没有返回可显示的回复。");
             }
         }
-        reply->deleteLater();
 
         // Bounded exponential-backoff + jitter retry for transient failures BEFORE any streamed text was emitted.
         constexpr int maxInteractiveRetries = 2;
-        if (!proactive && !stopped_ && retryable && state->text.isEmpty() && attempt < maxInteractiveRetries) {
+        if (!proactive && !guard->stopped_ && retryable && state->text.isEmpty() && attempt < maxInteractiveRetries) {
             const int delayMs = AppDiagnostics::retryBackoffDelayMs(attempt, 350, 2200, 0.25);
             AppDiagnostics::logEvent(QStringLiteral("WARN"), QStringLiteral("chat"), QStringLiteral("retry_scheduled"),
                                      traceId, errCode, elapsedMs,
                                      QStringLiteral("attempt=%1 delayMs=%2").arg(attempt + 1).arg(delayMs));
-            retryTimer_.disconnect();
-            connect(&retryTimer_, &QTimer::timeout, this, [this, gen, url, key, payload, prompt, proactive, privateSession, traceId, attempt] {
-                if (requestGen_ != gen || stopped_) {
-                    return;
-                }
-                startPreparedRequest(url, key, payload, prompt, proactive, privateSession, traceId, attempt + 1);
-            });
-            retryTimer_.start(delayMs);
+            guard->retryTimer_.disconnect();
+            connect(&guard->retryTimer_, &QTimer::timeout, guard.data(),
+                    [guard, gen, url, key, payload, prompt, proactive, privateSession, traceId, attempt] {
+                        if (!guard || guard->requestGen_ != gen || guard->stopped_) {
+                            return;
+                        }
+                        guard->startPreparedRequest(url, key, payload, prompt, proactive, privateSession, traceId, attempt + 1);
+                    });
+            guard->retryTimer_.start(delayMs);
             return;
         }
 
-        proactiveReply_ = false;
+        guard->proactiveReply_ = false;
         const bool ok = failure.isEmpty();
         AppDiagnostics::recordMetric(QStringLiteral("chat"), elapsedMs, ok);
         if (ok) {
-            breaker_.recordSuccess();
-        } else if (!stopped_ && (errCode == AuraErrorCode::Timeout || errCode == AuraErrorCode::NetworkOffline
-                                 || errCode == AuraErrorCode::UpstreamUnavailable || errCode == AuraErrorCode::RateLimited)) {
-            breaker_.recordFailure(QDateTime::currentMSecsSinceEpoch());
+            guard->breaker_.recordSuccess();
+        } else if (!guard->stopped_ && (errCode == AuraErrorCode::Timeout || errCode == AuraErrorCode::NetworkOffline
+                                        || errCode == AuraErrorCode::UpstreamUnavailable || errCode == AuraErrorCode::RateLimited)) {
+            guard->breaker_.recordFailure(QDateTime::currentMSecsSinceEpoch());
         }
         AppDiagnostics::logEvent(ok ? QStringLiteral("INFO") : QStringLiteral("WARN"),
                                  QStringLiteral("chat"), ok ? QStringLiteral("reply_ok") : QStringLiteral("reply_failed"),
                                  traceId, errCode, elapsedMs, ok ? QString{} : failure);
 
-        const bool useLocalSpeech = proactive && !stopped_ && !failure.isEmpty();
-        finishReply(prompt, useLocalSpeech ? QString{} : state->text, failure, proactive, privateSession);
+        const bool useLocalSpeech = proactive && !guard->stopped_ && !failure.isEmpty();
+        guard->finishReply(prompt, useLocalSpeech ? QString{} : state->text, failure, proactive, privateSession);
         if (useLocalSpeech) {
-            emit proactiveFailed();
+            emit guard->proactiveFailed();
         }
-    });
+    };
+
+    activeRequestId_ = BackgroundNetwork::postStream(
+        url, payload, headers, 60000, isLocal, 1024 * 1024, std::move(onChunk), std::move(onFinished));
 }
 
 void ChatSession::finishReply(const QString& prompt, QString text, QString error, bool proactive, bool privateSession)
@@ -636,89 +644,210 @@ void ChatSession::organize(bool manual)
         }
         return;
     }
-    if (roleId_.isEmpty() || !library_.available() || summaryReply_
+    if (roleId_.isEmpty() || !library_.available() || summaryRequestId_ != 0 || summaryPreparing_
         || (!manual && (!settings_.value(automaticSummarySetting, false).toBool() || busy()
                        || (summaryAttempt_.isValid() && summaryAttempt_.elapsed() < 60000)))) {
         return;
     }
-    QString error;
-    const auto batch = library_.summaryBatch(roleId_, manual, error);
-    if (!batch) {
-        if (!error.isEmpty() || manual) {
-            setSummaryStatus(error.isEmpty()
-                ? QStringLiteral("至少保留最近 8 轮对话，目前没有更早的对话可整理。") : error);
-        }
-        return;
-    }
-    const auto provider = configuredProvider(settings_, error);
-    if (!provider) {
+
+    const QUrl url = chatEndpoint(settings_.value(baseUrlSetting).toString());
+    const QString model = settings_.value(modelSetting).toString();
+    if (url.isEmpty() || model.isEmpty()) {
         if (manual) {
-            setSummaryStatus(error);
+            setSummaryStatus(QStringLiteral("请在「聊天记录」→「AI 接口」填写服务地址和模型。"));
         }
         return;
     }
-    const auto protectedKeys = library_.protectedMemoryKeys(roleId_, error);
-    if (!error.isEmpty()) {
-        setSummaryStatus(error);
+    if (settings_.value(consentEndpointSetting).toString() != url.toString(QUrl::FullyEncoded)) {
+        if (manual) {
+            setSummaryStatus(QStringLiteral("请在「聊天记录」→「AI 接口」先确认向此地址发送哪些数据。"));
+        }
         return;
     }
-    summaryAttempt_.start();
-    auto* reply = postChat(network_, *provider, summaryPrompt(*batch, protectedKeys), false);
-    summaryReply_ = reply;
-    setSummaryStatus(QStringLiteral("正在整理旧对话…"));
-    const auto body = std::make_shared<QByteArray>();
-    const auto consume = [reply, body] {
-        if (reply->isOpen() && body->size() <= 1024 * 1024) {
-            *body += reply->readAll();
-            if (body->size() > 1024 * 1024 && !reply->isFinished()) {
-                reply->abort();
+
+    const QString dbPath = library_.databasePath();
+    if (dbPath.isEmpty() || dbPath == QStringLiteral(":memory:")) {
+        QString error;
+        const auto batch = library_.summaryBatch(roleId_, manual, error);
+        if (!batch) {
+            if (!error.isEmpty() || manual) {
+                setSummaryStatus(error.isEmpty()
+                    ? QStringLiteral("至少保留最近 8 轮对话，目前没有更早的对话可整理。") : error);
             }
-        }
-    };
-    connect(reply, &QNetworkReply::readyRead, this, consume);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, body, batch, consume] {
-        summaryReply_ = nullptr;
-        consume();
-        reply->deleteLater();
-        if (settings_.value(privateChatSetting, false).toBool()) {
-            setSummaryStatus({});
             return;
         }
-        QString failure;
-        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (body->size() > 1024 * 1024) {
-            failure = QStringLiteral("整理结果过大。");
-        } else if (reply->error() != QNetworkReply::NoError || code < 200 || code >= 300) {
-            failure = chatApiError(*body);
-            if (failure.isEmpty()) {
-                failure = code ? QStringLiteral("接口返回 HTTP %1").arg(code) : reply->errorString();
+        const auto provider = configuredProvider(settings_, error);
+        if (!provider) {
+            if (manual) {
+                setSummaryStatus(error);
             }
-        } else if (const auto result = parseSummaryReply(*body, failure)) {
-            if (library_.saveSummary(roleId_, *batch, result->summary, result->facts, failure)) {
-                setSummaryStatus(QStringLiteral("旧对话已整理，可打开「记忆」查看。"));
-                return;
+            return;
+        }
+        const auto protectedKeys = library_.protectedMemoryKeys(roleId_, error);
+        if (!error.isEmpty()) {
+            setSummaryStatus(error);
+            return;
+        }
+        const QJsonObject body{{QStringLiteral("model"), provider->model}, {QStringLiteral("stream"), false},
+                               {QStringLiteral("messages"), summaryPrompt(*batch, protectedKeys)}};
+        summaryAttempt_.start();
+        startPreparedSummary(provider->url, provider->key, QJsonDocument(body).toJson(QJsonDocument::Compact),
+                             roleId_, *batch, ++summaryGen_);
+        return;
+    }
+
+    // Offload SQLite reads and Keychain lookup off the UI thread so clicking/focusing the pet never stalls.
+    summaryPreparing_ = true;
+    summaryAttempt_.start();
+    const quint64 gen = ++summaryGen_;
+    const QString roleId = roleId_;
+    const bool usesKey = settings_.value(usesKeySetting).toBool();
+    const bool localKey = settings_.value(localKeySetting, false).toBool();
+    const QPointer<ChatSession> guard(this);
+
+    (void)QtConcurrent::run([guard, gen, dbPath, roleId, manual, url, model, usesKey, localKey]() {
+        QString prepError;
+        std::optional<SummaryBatch> batch;
+        QString key;
+        QByteArray payload;
+        bool noBatch = false;
+
+        RoleLibrary worker;
+        if (worker.openReadOnly(dbPath, prepError)) {
+            batch = worker.summaryBatch(roleId, manual, prepError);
+            if (!batch) {
+                noBatch = true;
+            } else {
+                if (usesKey) {
+                    if (!readChatKey(url.toString(QUrl::FullyEncoded), localKey, key, prepError) || key.isEmpty()) {
+                        if (prepError.isEmpty()) {
+                            prepError = QStringLiteral("请在「AI 接口」重新保存 API Key。");
+                        }
+                    }
+                }
+                if (prepError.isEmpty()) {
+                    const auto protectedKeys = worker.protectedMemoryKeys(roleId, prepError);
+                    if (prepError.isEmpty()) {
+                        const QJsonObject body{{QStringLiteral("model"), model}, {QStringLiteral("stream"), false},
+                                               {QStringLiteral("messages"), summaryPrompt(*batch, protectedKeys)}};
+                        payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+                    }
+                }
             }
         }
-        setSummaryStatus(QStringLiteral("整理失败 · %1").arg(failure));
+
+        QMetaObject::invokeMethod(qApp, [guard, gen, manual, roleId, url, key = std::move(key),
+                                         payload = std::move(payload), batch = std::move(batch),
+                                         noBatch, prepError = std::move(prepError)]() mutable {
+            if (!guard || guard->summaryGen_ != gen || !guard->summaryPreparing_) {
+                return;
+            }
+            guard->summaryPreparing_ = false;
+            if (guard->roleId_ != roleId || guard->settings_.value(privateChatSetting, false).toBool()) {
+                return;
+            }
+            if (noBatch) {
+                if (!prepError.isEmpty() || manual) {
+                    guard->setSummaryStatus(prepError.isEmpty()
+                        ? QStringLiteral("至少保留最近 8 轮对话，目前没有更早的对话可整理。") : prepError);
+                }
+                return;
+            }
+            if (!prepError.isEmpty() || !batch) {
+                if (manual || !prepError.isEmpty()) {
+                    guard->setSummaryStatus(prepError);
+                }
+                return;
+            }
+            guard->startPreparedSummary(url, key, payload, roleId, *batch, gen);
+        }, Qt::QueuedConnection);
     });
+}
+
+void ChatSession::startPreparedSummary(const QUrl& url, const QString& key, const QByteArray& payload,
+                                       const QString& roleId, const SummaryBatch& batch, quint64 summaryGen)
+{
+    BackgroundNetwork::HeaderList headers{
+        {"Content-Type", "application/json"},
+        {"Accept", "application/json"},
+    };
+    if (!key.isEmpty()) {
+        headers.append({"Authorization", "Bearer " + key.toUtf8()});
+    }
+    const bool isLocal = url.host() == QLatin1String("localhost") || QHostAddress(url.host()).isLoopback();
+    setSummaryStatus(QStringLiteral("正在整理旧对话…"));
+    const QPointer<ChatSession> guard(this);
+    summaryRequestId_ = BackgroundNetwork::post(
+        url, payload, headers, 60000, isLocal, 1024 * 1024,
+        [guard, roleId, batch, summaryGen](const BackgroundNetwork::HttpResponse& resp) {
+            if (!guard) {
+                return;
+            }
+            guard->summaryRequestId_ = 0;
+            if (summaryGen != guard->summaryGen_ || guard->roleId_ != roleId
+                || guard->settings_.value(privateChatSetting, false).toBool()) {
+                guard->setSummaryStatus({});
+                return;
+            }
+            QString failure;
+            const int code = resp.statusCode;
+            if (resp.oversized) {
+                failure = QStringLiteral("整理结果过大。");
+            } else if (resp.networkError != QNetworkReply::NoError || code < 200 || code >= 300) {
+                failure = chatApiError(resp.body);
+                if (failure.isEmpty()) {
+                    failure = code ? QStringLiteral("接口返回 HTTP %1").arg(code) : resp.errorString;
+                }
+            } else if (const auto result = parseSummaryReply(resp.body, failure)) {
+                const QString dbPath = guard->library_.databasePath();
+                if (dbPath.isEmpty() || dbPath == QStringLiteral(":memory:")) {
+                    if (guard->library_.saveSummary(roleId, batch, result->summary, result->facts, failure)) {
+                        guard->setSummaryStatus(QStringLiteral("旧对话已整理，可打开「记忆」查看。"));
+                        return;
+                    }
+                } else {
+                    const QString summaryText = result->summary;
+                    const auto facts = result->facts;
+                    (void)QtConcurrent::run(chatPersistencePool(), [guard, summaryGen, dbPath, roleId, batch, summaryText, facts]() {
+                        RoleLibrary writer;
+                        QString writeErr;
+                        bool saved = false;
+                        if (writer.open(dbPath, writeErr)) {
+                            saved = writer.saveSummary(roleId, batch, summaryText, facts, writeErr);
+                        }
+                        if (QCoreApplication* app = QCoreApplication::instance()) {
+                            QMetaObject::invokeMethod(app, [guard, summaryGen, roleId, saved, writeErr = std::move(writeErr)] {
+                                if (!guard || guard->summaryGen_ != summaryGen || guard->roleId_ != roleId) {
+                                    return;
+                                }
+                                if (saved) {
+                                    guard->setSummaryStatus(QStringLiteral("旧对话已整理，可打开「记忆」查看。"));
+                                } else {
+                                    guard->setSummaryStatus(QStringLiteral("整理失败 · %1").arg(writeErr));
+                                }
+                            }, Qt::QueuedConnection);
+                        }
+                    });
+                    return;
+                }
+            }
+            guard->setSummaryStatus(QStringLiteral("整理失败 · %1").arg(failure));
+        });
 }
 
 void ChatSession::cancelRequests()
 {
     ++requestGen_;
+    ++summaryGen_;
     preparing_ = false;
+    summaryPreparing_ = false;
     retryTimer_.stop();
     retryTimer_.disconnect();
-    cancelRequest(active_);
-    cancelRequest(summaryReply_);
-    proactiveReply_ = false;
-}
-
-void ChatSession::cancelRequest(QNetworkReply*& request)
-{
-    if (auto* reply = std::exchange(request, nullptr)) {
-        disconnect(reply, nullptr, this, nullptr);
-        reply->abort();
-        reply->deleteLater();
+    if (const quint64 id = std::exchange(activeRequestId_, 0)) {
+        BackgroundNetwork::cancel(id);
     }
+    if (const quint64 id = std::exchange(summaryRequestId_, 0)) {
+        BackgroundNetwork::cancel(id);
+    }
+    proactiveReply_ = false;
 }

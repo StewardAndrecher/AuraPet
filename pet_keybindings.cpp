@@ -1,5 +1,6 @@
 #include "pet_keybindings.h"
 
+#include <QHash>
 #include <QKeyCombination>
 #include <QKeyEvent>
 #include <QStringList>
@@ -61,6 +62,58 @@ const PetActionDescriptor* descriptorFor(PetActionId id)
         }
     }
     return nullptr;
+}
+
+struct KeybindingCacheEntry {
+    QString settingsIdentity;
+    QHash<int, PetActionBinding> bindings;
+};
+
+QHash<const QSettings*, KeybindingCacheEntry>& keybindingCache()
+{
+    static QHash<const QSettings*, KeybindingCacheEntry> cache;
+    return cache;
+}
+
+QString settingsIdentityFor(const QSettings& settings)
+{
+    return settings.fileName() + u'|' + settings.organizationName() + u'|' + settings.applicationName();
+}
+
+void invalidateKeybindingCache(const QSettings& settings)
+{
+    keybindingCache().remove(&settings);
+}
+
+PetActionBinding loadPetKeybindingUncached(const QSettings& settings, const PetActionDescriptor& desc)
+{
+    PetActionBinding binding;
+    const QString k1 = slotKey(desc.key, 1);
+    const QString k2 = slotKey(desc.key, 2);
+    binding.primary = settings.contains(k1)
+        ? QKeySequence::fromString(settings.value(k1).toString(), QKeySequence::PortableText)
+        : desc.defaultPrimary;
+    binding.secondary = settings.contains(k2)
+        ? QKeySequence::fromString(settings.value(k2).toString(), QKeySequence::PortableText)
+        : desc.defaultSecondary;
+    return binding;
+}
+
+const QHash<int, PetActionBinding>& cachedBindingsFor(const QSettings& settings)
+{
+    const QString identity = settingsIdentityFor(settings);
+    auto& cache = keybindingCache();
+    auto it = cache.find(&settings);
+    if (it != cache.end() && it->settingsIdentity == identity) {
+        return it->bindings;
+    }
+    KeybindingCacheEntry entry;
+    entry.settingsIdentity = identity;
+    for (const auto& desc : availablePetActions()) {
+        entry.bindings.insert(static_cast<int>(desc.id), loadPetKeybindingUncached(settings, desc));
+    }
+    it = cache.insert(&settings, std::move(entry));
+    return it->bindings;
 }
 }
 
@@ -162,20 +215,10 @@ const QList<PetActionDescriptor>& availablePetActions()
 
 PetActionBinding loadPetKeybinding(const QSettings& settings, PetActionId action)
 {
-    PetActionBinding binding;
-    const auto* desc = descriptorFor(action);
-    if (!desc) {
-        return binding;
+    if (!descriptorFor(action)) {
+        return {};
     }
-    const QString k1 = slotKey(desc->key, 1);
-    const QString k2 = slotKey(desc->key, 2);
-    binding.primary = settings.contains(k1)
-        ? QKeySequence::fromString(settings.value(k1).toString(), QKeySequence::PortableText)
-        : desc->defaultPrimary;
-    binding.secondary = settings.contains(k2)
-        ? QKeySequence::fromString(settings.value(k2).toString(), QKeySequence::PortableText)
-        : desc->defaultSecondary;
-    return binding;
+    return cachedBindingsFor(settings).value(static_cast<int>(action));
 }
 
 void savePetKeybinding(QSettings& settings, PetActionId action, const PetActionBinding& binding)
@@ -186,6 +229,7 @@ void savePetKeybinding(QSettings& settings, PetActionId action, const PetActionB
     }
     settings.setValue(slotKey(desc->key, 1), binding.primary.toString(QKeySequence::PortableText));
     settings.setValue(slotKey(desc->key, 2), binding.secondary.toString(QKeySequence::PortableText));
+    invalidateKeybindingCache(settings);
     settings.sync();
 }
 
@@ -195,6 +239,7 @@ void resetAllPetKeybindings(QSettings& settings)
         settings.remove(slotKey(desc.key, 1));
         settings.remove(slotKey(desc.key, 2));
     }
+    invalidateKeybindingCache(settings);
     settings.sync();
 }
 
@@ -204,6 +249,7 @@ void clearAllPetKeybindings(QSettings& settings)
         settings.setValue(slotKey(desc.key, 1), QString());
         settings.setValue(slotKey(desc.key, 2), QString());
     }
+    invalidateKeybindingCache(settings);
     settings.sync();
 }
 
@@ -212,9 +258,9 @@ std::optional<PetActionId> matchPetKeyEvent(const QSettings& settings, const QKe
     if (event.isAutoRepeat()) {
         return std::nullopt;
     }
+    const auto& bindings = cachedBindingsFor(settings);
     for (const auto& desc : availablePetActions()) {
-        const PetActionBinding binding = loadPetKeybinding(settings, desc.id);
-        if (binding.matches(event)) {
+        if (bindings.value(static_cast<int>(desc.id)).matches(event)) {
             return desc.id;
         }
     }

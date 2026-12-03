@@ -4,13 +4,18 @@ on:
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish/overwrite (leave empty to use v<VERSION.txt>)
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
   build-macos:
-    name: macOS arm64
+    name: macOS arm64 (Light)
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -34,9 +39,11 @@ jobs:
           cmake --build build --parallel
 
       - name: Run regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir build --output-on-failure
 
-      - name: Package macOS One-Click Installer
+      - name: Package macOS Light Installer
         run: |
           QT_PREFIX="$(brew --prefix qt@6)"
           chmod +x distribution/package-macos.sh
@@ -51,7 +58,7 @@ jobs:
             dist/*SHA256SUMS.txt
 
   build-windows:
-    name: Windows x64
+    name: Windows x64 (Light + GPT-SoVITS v2Pro Full)
     # Pin to Windows Server 2022: windows-latest now ships without VS 2022,
     # while Qt 6.7.3 msvc2019_64 and the MSVC generator below need it.
     runs-on: windows-2022
@@ -90,38 +97,59 @@ jobs:
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin;$env:PATH"
           ctest --test-dir build -C Release --output-on-failure
 
+      - name: Set up Python for GPT-SoVITS v2Pro offline model bundle
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch clean GPT-SoVITS v2Pro / v2ProPlus source & pretrained weights
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade huggingface_hub
+          python voice/setup_gptsovits.py bundle-models --install-dir "$env:RUNNER_TEMP\gsv-bundle" --variant v2ProPlus
+
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Package Windows One-Click Installer
+      - name: Package Windows Light & GPT-SoVITS v2Pro Full Installers
         shell: pwsh
         run: |
           .\distribution\package-windows.ps1 `
             -BuiltExe "build\Release\AuraPet.exe" `
             -QtBinDir "$env:QT_ROOT_DIR\bin" `
             -VcpkgBinDir "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" `
+            -GptSovitsBundleDir "$env:RUNNER_TEMP\gsv-bundle\GPT-SoVITS" `
             -OutputDir "dist"
+          Get-ChildItem dist | Format-Table Name, Length
 
-      - name: Upload Windows artifact
+      - name: Upload Windows Light artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aurapet-windows-x64
+          name: aurapet-windows-x64-light
           path: |
-            dist/*.zip
+            dist/*Windows-x64-Light.zip
             dist/*SHA256SUMS.txt
 
+      - name: Upload Windows GPT-SoVITS v2Pro Full artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurapet-windows-x64-gptsovits-v2pro
+          compression-level: 0
+          path: |
+            dist/*Windows-x64-GPTSoVITS-v2Pro.zip
+
   release:
-    name: Publish GitHub Release
+    name: Publish / Overwrite GitHub Release (3 Packages)
     needs: [ build-macos, build-windows ]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Download all 3 release package artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -130,13 +158,39 @@ jobs:
       - name: Merge SHA256SUMS
         run: |
           VERSION="$(tr -d '[:space:]' < VERSION.txt)"
-          cat release-assets/*SHA256SUMS.txt > "release-assets/AuraPet-${VERSION}-SHA256SUMS.txt"
+          cat release-assets/*-macOS-SHA256SUMS.txt release-assets/*-Windows-SHA256SUMS.txt \
+            > "release-assets/AuraPet-${VERSION}-SHA256SUMS.txt"
           rm -f release-assets/*-macOS-SHA256SUMS.txt release-assets/*-Windows-SHA256SUMS.txt
+          ls -lh release-assets/
+          cat "release-assets/AuraPet-${VERSION}-SHA256SUMS.txt"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: distribution/release-notes-v1.0.35.md
-          files: |
-            release-assets/*.zip
-            release-assets/AuraPet-*-SHA256SUMS.txt
+      - name: Overwrite existing Release with the 3 packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION.txt)"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v${VERSION}"
+          fi
+          NOTES="distribution/release-notes-${TAG}.md"
+          if [[ ! -f "$NOTES" ]]; then
+            NOTES="distribution/release-notes-v1.0.35.md"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Existing release $TAG found; pruning obsolete assets before overwriting..."
+            for asset in $(gh release view "$TAG" --json assets --jq '.assets[].name'); do
+              gh release delete-asset "$TAG" "$asset" -y
+            done
+            gh release edit "$TAG" --title "AuraPet ${TAG}" --notes-file "$NOTES"
+            gh release upload "$TAG" release-assets/*.zip "release-assets/AuraPet-${VERSION}-SHA256SUMS.txt" --clobber
+          else
+            gh release create "$TAG" \
+              --title "AuraPet ${TAG}" \
+              --notes-file "$NOTES" \
+              release-assets/*.zip "release-assets/AuraPet-${VERSION}-SHA256SUMS.txt"
+          fi

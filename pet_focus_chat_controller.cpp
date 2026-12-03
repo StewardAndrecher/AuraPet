@@ -1,4 +1,5 @@
 #include "pet_focus_chat_controller.h"
+#include "background_network.h"
 #include "desktop_pet_manager.h"
 #include "focus_session.h"
 #include "mac_companion_services.h"
@@ -15,10 +16,6 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QNetworkAccessManager>
-#include <QNetworkProxy>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QScreen>
@@ -103,10 +100,7 @@ void PetFocusChatController::wireFocusAndTrainingSignals()
         }
         for (const auto& pet : manager_.pets()) {
             if (pet->window().isVisible()) {
-                QString err;
-                const auto events = manager_.library().shareFor(pet->roleId(), err, false)
-                                        .behavior.value(QStringLiteral("events")).toObject();
-                pet->runBinding(events.value(eventKey(CompanionEvent::FocusStarted)).toObject(), true);
+                pet->runBinding(pet->eventBinding(CompanionEvent::FocusStarted), true);
             }
         }
     });
@@ -171,21 +165,15 @@ void PetFocusChatController::syncQwenVoicePoolConfig()
     endpoint.setPath(QStringLiteral("/v1/config"));
     endpoint.setQuery({});
 
-    auto* nam = new QNetworkAccessManager(this);
-    nam->setProxy(QNetworkProxy::NoProxy);
-    QNetworkRequest request(endpoint);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    request.setTransferTimeout(2000);
-
     QJsonObject payload;
     payload.insert(QStringLiteral("max_workers"), manager_.qwenMaxWorkers());
     payload.insert(QStringLiteral("idle_unload_sec"), manager_.qwenIdleUnloadEnabled() ? 600.0 : 0.0);
 
-    QNetworkReply* reply = nam->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, nam, [nam, reply] {
-        reply->deleteLater();
-        nam->deleteLater();
-    });
+    const BackgroundNetwork::HeaderList headers{
+        {"Content-Type", "application/json"},
+    };
+    (void)BackgroundNetwork::post(endpoint, QJsonDocument(payload).toJson(QJsonDocument::Compact),
+                                  headers, 2000, true, 16 * 1024, {});
 }
 
 void PetFocusChatController::onUserChatStarted(const QString& activeRoleId)
@@ -232,10 +220,13 @@ void PetFocusChatController::checkReminders()
     }
     const QDateTime now = QDateTime::currentDateTime();
     const ForegroundContext fg = manager_.currentForegroundContext();
+    const bool periodicSave = (++saveStateTick_ % 6 == 0);
     bool voiceBusy = false;
     for (const auto& pet : pets) {
         pet->syncCompanionRhythm(fg, now);
-        pet->saveState(false);
+        if (periodicSave && !pet->window().isDragging()) {
+            pet->saveState(false);
+        }
         voiceBusy = voiceBusy || pet->isVoiceBusy();
     }
     const int count = static_cast<int>(pets.size());

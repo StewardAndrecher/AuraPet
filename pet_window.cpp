@@ -1,33 +1,87 @@
 #include "pet_window.h"
 #include "pet_asset.h"
+#include "runtime_profile.h"
 
 #include <QApplication>
 #include <QBuffer>
 #include <QDragEnterEvent>
+#include <QGuiApplication>
 #include <QHideEvent>
 #include <QImageReader>
 #include <QKeyEvent>
+#include <QMetaObject>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPointer>
 #include <QScreen>
 #include <QShowEvent>
+#include <QtConcurrentRun>
 #include <QTimer>
 #include <QUrl>
 
 #include <cmath>
 #include <utility>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+namespace {
+HWND nativeWinHwnd(const QWidget& widget)
+{
+    if (QGuiApplication::platformName() != QLatin1String("windows")
+        || !widget.testAttribute(Qt::WA_WState_Created)) {
+        return nullptr;
+    }
+    const WId id = const_cast<QWidget&>(widget).internalWinId();
+    HWND hwnd = id ? reinterpret_cast<HWND>(id) : nullptr;
+    return (hwnd && IsWindow(hwnd)) ? hwnd : nullptr;
+}
+} // namespace
+#endif
+
 PetWindow::PetWindow()
-    : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint)
+#ifdef Q_OS_MACOS
+    : QWidget(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint),
+#else
+    : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint),
+#endif
+      idlePlayer_(this),
+      actionPlayer_(this)
 {
     setAttribute(Qt::WA_TranslucentBackground);
+    setAttribute(Qt::WA_ShowWithoutActivating, true);
+#ifdef Q_OS_MACOS
+    setAttribute(Qt::WA_MacAlwaysShowToolWindow, true);
+#endif
     setAcceptDrops(true);
     setWindowTitle(QStringLiteral("AuraPet"));
     setFocusPolicy(Qt::StrongFocus);
+    connect(&idlePlayer_, &PetAnimationPlayer::frameReady, this, [this] {
+        if (actionFrame_.isNull()) {
+            update();
+        }
+    });
+    connect(&actionPlayer_, &PetAnimationPlayer::frameReady, this, [this] {
+        if (!actionFrame_.isNull()) {
+            update();
+        }
+    });
+    connect(&actionPlayer_, &PetAnimationPlayer::finished, this, [this] {
+        if (!actionFrame_.isNull()) {
+            returnToIdle();
+        }
+    });
     actionHold_.setSingleShot(true);
     connect(&actionHold_, &QTimer::timeout, this, &PetWindow::returnToIdle);
+    dragFlushTimer_.setSingleShot(true);
+    dragFlushTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&dragFlushTimer_, &QTimer::timeout, this, &PetWindow::flushPendingDragMove);
     bounceAnimation_.setDuration(630);
     bounceAnimation_.setStartValue(0.0);
     bounceAnimation_.setEndValue(1.0);
@@ -82,36 +136,9 @@ QRect opaqueBounds(const QImage& img)
     return QRect(minX, minY, qMin(w - minX, maxX - minX + step), qMin(h - minY, maxY - minY + step));
 }
 
-QRectF computeVisualNormRect(const QByteArray& sourceBytes, const QPixmap& firstFrame)
+QRectF normalizedBoundsFromRect(const QRect& unionRect, int baseW, int baseH)
 {
-    const QImage firstImg = firstFrame.toImage();
-    if (firstImg.isNull()) {
-        return QRectF(0.0, 0.0, 1.0, 1.0);
-    }
-    const int baseW = qMax(1, firstImg.width());
-    const int baseH = qMax(1, firstImg.height());
-    QRect unionRect = opaqueBounds(firstImg);
-    if (!sourceBytes.isEmpty()) {
-        QBuffer buf;
-        buf.setData(sourceBytes);
-        if (buf.open(QIODevice::ReadOnly)) {
-            QImageReader reader(&buf);
-            const int count = reader.imageCount();
-            if (count > 1) {
-                const int samples = qMin(8, count);
-                const int stride = qMax(1, count / samples);
-                for (int i = 0; i < count; i += stride) {
-                    if (reader.jumpToImage(i)) {
-                        const QImage frame = reader.read();
-                        if (!frame.isNull() && frame.size() == firstImg.size()) {
-                            unionRect = unionRect.united(opaqueBounds(frame));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (unionRect.isEmpty()) {
+    if (unionRect.isEmpty() || baseW <= 0 || baseH <= 0) {
         return QRectF(0.0, 0.0, 1.0, 1.0);
     }
     const double nx = qBound(0.0, double(unionRect.left()) / baseW, 0.92);
@@ -119,6 +146,42 @@ QRectF computeVisualNormRect(const QByteArray& sourceBytes, const QPixmap& first
     const double nw = qBound(0.08, double(unionRect.width()) / baseW, 1.0 - nx);
     const double nh = qBound(0.08, double(unionRect.height()) / baseH, 1.0 - ny);
     return QRectF(nx, ny, nw, nh);
+}
+
+QRectF computeFirstFrameVisualNormRect(const QImage& firstImg, QRect& outFirstBounds)
+{
+    if (firstImg.isNull()) {
+        outFirstBounds = {};
+        return QRectF(0.0, 0.0, 1.0, 1.0);
+    }
+    outFirstBounds = opaqueBounds(firstImg);
+    return normalizedBoundsFromRect(outFirstBounds, qMax(1, firstImg.width()), qMax(1, firstImg.height()));
+}
+
+QRectF computeMultiFrameVisualNormRect(const QByteArray& sourceBytes, const QSize& expectedSize, QRect unionRect)
+{
+    if (sourceBytes.isEmpty() || expectedSize.isEmpty()) {
+        return normalizedBoundsFromRect(unionRect, qMax(1, expectedSize.width()), qMax(1, expectedSize.height()));
+    }
+    QBuffer buf;
+    buf.setData(sourceBytes);
+    if (buf.open(QIODevice::ReadOnly)) {
+        QImageReader reader(&buf);
+        const int count = reader.imageCount();
+        if (count > 1) {
+            const int samples = qMin(8, count);
+            const int stride = qMax(1, count / samples);
+            for (int i = 0; i < count; i += stride) {
+                if (reader.jumpToImage(i)) {
+                    const QImage frame = reader.read();
+                    if (!frame.isNull() && frame.size() == expectedSize) {
+                        unionRect = unionRect.united(opaqueBounds(frame));
+                    }
+                }
+            }
+        }
+    }
+    return normalizedBoundsFromRect(unionRect, qMax(1, expectedSize.width()), qMax(1, expectedSize.height()));
 }
 } // namespace
 
@@ -130,22 +193,47 @@ void PetWindow::setAsset(PetAsset asset, int scalePercent)
     listenAckAnimation_.stop();
     listenAckProgress_ = 1;
     setThinkingBreath(false);
-    const QByteArray sourceBytes = asset.source;
-    movie_ = std::move(asset.movie);
+    const QByteArray sourceBytes = std::move(asset.source);
+    const bool hasMovie = (asset.movie != nullptr);
     firstFrame_ = std::move(asset.firstFrame);
-    cachedIdleScaled_ = {};
-    cachedIdlePixelSize_ = {};
-    cachedIdleFrameNumber_ = -2;
     movieStarted_ = false;
     rawAssetSize_ = firstFrame_.deviceIndependentSize().toSize().expandedTo(QSize(1, 1));
-    visualNormRect_ = computeVisualNormRect(sourceBytes, firstFrame_);
+    const QImage firstImg = firstFrame_.toImage();
+    QRect firstBounds;
+    visualNormRect_ = computeFirstFrameVisualNormRect(firstImg, firstBounds);
+    const quint64 normGen = ++visualNormGen_;
+    if (hasMovie && !sourceBytes.isEmpty() && !firstImg.isNull()) {
+        const QPointer<PetWindow> guarded(this);
+        const QSize expectedSize = firstImg.size();
+        (void)QtConcurrent::run([guarded, normGen, sourceBytes, expectedSize, firstBounds]() {
+            const QRectF refined = computeMultiFrameVisualNormRect(sourceBytes, expectedSize, firstBounds);
+            if (!qApp) {
+                return;
+            }
+            QMetaObject::invokeMethod(qApp, [guarded, normGen, refined] {
+                if (!guarded || guarded->visualNormGen_ != normGen) {
+                    return;
+                }
+                const qreal diff = qAbs(refined.x() - guarded->visualNormRect_.x())
+                    + qAbs(refined.y() - guarded->visualNormRect_.y())
+                    + qAbs(refined.width() - guarded->visualNormRect_.width())
+                    + qAbs(refined.height() - guarded->visualNormRect_.height());
+                if (diff > 0.025) {
+                    guarded->visualNormRect_ = refined;
+                    if (!guarded->dragMoved_) {
+                        guarded->recomputeBaseSize(true);
+                    }
+                }
+            }, Qt::QueuedConnection);
+        });
+    }
     scalePercent_ = qBound(50, scalePercent, 200);
     recomputeBaseSize(false);
-    if (movie_) {
-        connect(movie_.get(), &QMovie::frameChanged, this, [this] { update(); });
-        if (isVisible()) {
-            resumeAnimation();
-        }
+    const qreal dpr = qMax(1.0, devicePixelRatioF());
+    const QSize targetPixels = (QSizeF(size()) * dpr).toSize().expandedTo(QSize(1, 1));
+    idlePlayer_.load(sourceBytes, firstFrame_, targetPixels, dpr, false, true);
+    if (idlePlayer_.isAnimated() && isVisible()) {
+        resumeAnimation();
     }
     update();
 }
@@ -168,8 +256,6 @@ void PetWindow::recomputeBaseSize(bool preserveFootAnchor)
         nextBase.scale(360, 360, Qt::KeepAspectRatio);
     }
     baseSize_ = nextBase.expandedTo(QSize(1, 1));
-    cachedIdleScaled_ = {};
-    cachedIdlePixelSize_ = {};
     if (preserveFootAnchor) {
         const QSize nextDisplay = (baseSize_ * (scalePercent_ / 100.0)).expandedTo(QSize(1, 1));
         const QRectF nextVis(visualNormRect_.x() * nextDisplay.width(),
@@ -311,8 +397,12 @@ void PetWindow::placeOnDisplay(const QPoint& position, const QScreen* screen, bo
 {
     QSize displaySize = (baseSize_ * (scalePercent_ / 100.0)).expandedTo(QSize(1, 1));
     if (!screen) {
-        setFixedSize(displaySize);
-        move(position);
+        if (size() != displaySize || minimumSize() != displaySize || maximumSize() != displaySize) {
+            setFixedSize(displaySize);
+        }
+        if (pos() != position) {
+            move(position);
+        }
         return;
     }
 
@@ -320,11 +410,14 @@ void PetWindow::placeOnDisplay(const QPoint& position, const QScreen* screen, bo
     if (displaySize.width() > bounds.width() || displaySize.height() > bounds.height()) {
         displaySize.scale(bounds.size(), Qt::KeepAspectRatio);
     }
-    setFixedSize(displaySize.expandedTo(QSize(1, 1)));
+    const QSize clampedSize = displaySize.expandedTo(QSize(1, 1));
+    if (size() != clampedSize || minimumSize() != clampedSize || maximumSize() != clampedSize) {
+        setFixedSize(clampedSize);
+    }
     const int minX = bounds.left();
     const int minY = bounds.top();
-    const int maxX = qMax(minX, bounds.right() - width() + 1);
-    const int maxY = qMax(minY, bounds.bottom() - height() + 1);
+    const int maxX = qMax(minX, bounds.right() - clampedSize.width() + 1);
+    const int maxY = qMax(minY, bounds.bottom() - clampedSize.height() + 1);
     const auto fit = [snapToEdge](int value, int minimum, int maximum) {
         const int bounded = qBound(minimum, value, maximum);
         if (snapToEdge && bounded - minimum <= 18) {
@@ -335,11 +428,47 @@ void PetWindow::placeOnDisplay(const QPoint& position, const QScreen* screen, bo
         }
         return bounded;
     };
-    move(fit(position.x(), minX, maxX), fit(position.y(), minY, maxY));
+    const QPoint targetPos(fit(position.x(), minX, maxX), fit(position.y(), minY, maxY));
+    if (pos() != targetPos) {
+        move(targetPos);
+    }
+    syncAnimationPixelSize();
+}
+
+void PetWindow::syncAnimationPixelSize()
+{
+    const qreal dpr = qMax(1.0, devicePixelRatioF());
+    const QSize targetPixels = (QSizeF(size()) * dpr).toSize().expandedTo(QSize(1, 1));
+    if (!firstFrame_.isNull()) {
+        idlePlayer_.setTargetPixels(targetPixels, dpr);
+    }
+    if (!actionFrame_.isNull()) {
+        actionPlayer_.setTargetPixels(targetPixels, dpr);
+    }
 }
 
 void PetWindow::setClickThrough(bool enabled)
 {
+    if (clickThrough_ == enabled) {
+        return;
+    }
+    clickThrough_ = enabled;
+    setProperty("auraClickThrough", enabled);
+#ifdef Q_OS_WIN
+    if (HWND hwnd = nativeWinHwnd(*this)) {
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        exStyle |= WS_EX_LAYERED;
+        if (enabled) {
+            exStyle |= WS_EX_TRANSPARENT;
+        } else {
+            exStyle &= ~WS_EX_TRANSPARENT;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        return;
+    }
+#endif
     if (windowFlags().testFlag(Qt::WindowTransparentForInput) == enabled) {
         return;
     }
@@ -356,14 +485,27 @@ void PetWindow::setClickThrough(bool enabled)
 
 void PetWindow::setAlwaysOnTop(bool enabled)
 {
-    alwaysOnTop_ = enabled;
-    if (windowFlags().testFlag(Qt::WindowStaysOnTopHint) == enabled) {
+    setLayerMode(enabled ? PetWindowLayerMode::AlwaysOnTop : PetWindowLayerMode::Normal);
+}
+
+void PetWindow::setLayerMode(PetWindowLayerMode mode)
+{
+    layerMode_ = mode;
+    const bool topmost = (mode == PetWindowLayerMode::AlwaysOnTop);
+#ifdef Q_OS_WIN
+    if (HWND hwnd = nativeWinHwnd(*this)) {
+        SetWindowPos(hwnd, topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return;
+    }
+#endif
+    if (windowFlags().testFlag(Qt::WindowStaysOnTopHint) == topmost) {
         return;
     }
     const bool visible = isVisible();
     const QPoint position = pos();
     setProperty("auraTransientHide", true);
-    setWindowFlag(Qt::WindowStaysOnTopHint, enabled);
+    setWindowFlag(Qt::WindowStaysOnTopHint, topmost);
     placeAt(position);
     if (visible) {
         show();
@@ -438,12 +580,12 @@ void PetWindow::paintEvent(QPaintEvent*)
     QPainter painter(this);
     painter.setRenderHint(QPainter::SmoothPixmapTransform);
     painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.fillRect(rect(), Qt::transparent);
     const bool hasTransitPose = !qFuzzyIsNull(transitLean_)
         || !qFuzzyCompare(transitScaleX_, 1.0)
         || !qFuzzyCompare(transitScaleY_, 1.0);
     const bool hasListenMotion = listenAckProgress_ < 1.0 || thinkingBreathActive_;
     if (!qFuzzyIsNull(aimLean_) || bounceProgress_ < 1 || hasTransitPose || hasListenMotion) {
-        painter.fillRect(rect(), Qt::transparent);
         const QPointF pivot = (hasTransitPose || hasListenMotion)
             ? QPointF(rect().center().x(), rect().bottom() - height() * 0.10)
             : QPointF(rect().center());
@@ -463,42 +605,31 @@ void PetWindow::paintEvent(QPaintEvent*)
                       clearance * transitScaleY_ * breathScaleY * (1 - pulse * .035));
         painter.translate(-pivot);
     }
-    if (!actionFrame_.isNull()) {
-        const auto moving = actionMovie_ ? actionMovie_->currentPixmap() : QPixmap{};
-        const auto frame = moving.isNull() ? actionFrame_ : moving;
-        const auto fit = frame.size().scaled(size(), Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
-        painter.fillRect(rect(), Qt::transparent);
-        painter.drawPixmap(QRect((width() - fit.width()) / 2, height() - fit.height(), fit.width(), fit.height()), frame);
-        return;
-    }
-    const int frameIndex = movie_ ? movie_->currentFrameNumber() : -1;
     const qreal dpr = qMax(1.0, devicePixelRatioF());
     const QSize targetPixels = (QSizeF(size()) * dpr).toSize().expandedTo(QSize(1, 1));
-    if (cachedIdleScaled_.isNull() || cachedIdleFrameNumber_ != frameIndex || cachedIdlePixelSize_ != targetPixels) {
-        const QPixmap current = movie_ ? movie_->currentPixmap() : firstFrame_;
-        const QPixmap& source = current.isNull() ? firstFrame_ : current;
-        if (!source.isNull()) {
-            if (source.size() == targetPixels) {
-                cachedIdleScaled_ = source;
-            } else if (source.size() != firstFrame_.size() && !firstFrame_.isNull()) {
-                cachedIdleScaled_ = source.scaled(targetPixels, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            } else {
-                cachedIdleScaled_ = source.scaled(targetPixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            }
-            cachedIdleScaled_.setDevicePixelRatio(dpr);
-            cachedIdleFrameNumber_ = frameIndex;
-            cachedIdlePixelSize_ = targetPixels;
-        }
-    }
-    if (!cachedIdleScaled_.isNull()) {
-        const QSize drawSize = cachedIdleScaled_.deviceIndependentSize().toSize();
-        if (drawSize != size()) {
-            painter.fillRect(rect(), Qt::transparent);
+    if (!actionFrame_.isNull()) {
+        actionPlayer_.setTargetPixels(targetPixels, dpr);
+        const QPixmap frame = actionPlayer_.currentPixmap();
+        if (!frame.isNull()) {
+            const QSize drawSize = frame.deviceIndependentSize().toSize();
             painter.drawPixmap(QRect((width() - drawSize.width()) / 2, height() - drawSize.height(),
                                      drawSize.width(), drawSize.height()),
-                               cachedIdleScaled_);
-        } else {
-            painter.drawPixmap(rect(), cachedIdleScaled_);
+                               frame);
+        }
+        return;
+    }
+    if (!firstFrame_.isNull()) {
+        idlePlayer_.setTargetPixels(targetPixels, dpr);
+        const QPixmap frame = idlePlayer_.currentPixmap();
+        if (!frame.isNull()) {
+            const QSize drawSize = frame.deviceIndependentSize().toSize();
+            if (drawSize != size()) {
+                painter.drawPixmap(QRect((width() - drawSize.width()) / 2, height() - drawSize.height(),
+                                         drawSize.width(), drawSize.height()),
+                                   frame);
+            } else {
+                painter.drawPixmap(rect(), frame);
+            }
         }
     }
 }
@@ -507,29 +638,13 @@ void PetWindow::playAction(PetAsset asset, int stillDurationMs)
 {
     clearAction();
     actionFrame_ = std::move(asset.firstFrame);
-    if (movie_ && movie_->state() == QMovie::Running) {
-        movie_->setPaused(true);
+    if (idlePlayer_.isRunning()) {
+        idlePlayer_.setPaused(true);
     }
-    if (asset.movie && asset.movie->frameCount() != 1) {
-        actionMovie_ = std::move(asset.movie);
-        const QPointer<QMovie> source = actionMovie_.get();
-        const auto finish = [this, source] {
-            QTimer::singleShot(0, this, [this, source] {
-                if (source && actionMovie_.get() == source.data()) {
-                    returnToIdle();
-                }
-            });
-        };
-        connect(actionMovie_.get(), &QMovie::frameChanged, this, [this, finish](int frame) {
-            if (frame == 0 && precedingActionFrame_ > 0) {
-                finish();
-            }
-            precedingActionFrame_ = frame;
-            update();
-        });
-        connect(actionMovie_.get(), &QMovie::finished, this, finish);
-        connect(actionMovie_.get(), &QMovie::error, this, finish);
-    } else {
+    const qreal dpr = qMax(1.0, devicePixelRatioF());
+    const QSize targetPixels = (QSizeF(size()) * dpr).toSize().expandedTo(QSize(1, 1));
+    actionPlayer_.load(std::move(asset.source), actionFrame_, targetPixels, dpr, true, false);
+    if (!actionPlayer_.isAnimated()) {
         holdRemaining_ = qMax(1, stillDurationMs);
     }
     if (isVisible()) {
@@ -540,12 +655,8 @@ void PetWindow::playAction(PetAsset asset, int stillDurationMs)
 
 void PetWindow::resumeAction()
 {
-    if (actionMovie_) {
-        if (actionMovie_->state() == QMovie::Paused) {
-            actionMovie_->setPaused(false);
-        } else if (actionMovie_->state() == QMovie::NotRunning) {
-            actionMovie_->start();
-        }
+    if (actionPlayer_.isAnimated()) {
+        actionPlayer_.start();
     } else if (holdRemaining_ > 0) {
         actionHold_.start(holdRemaining_);
     }
@@ -554,10 +665,9 @@ void PetWindow::resumeAction()
 void PetWindow::clearAction()
 {
     actionHold_.stop();
-    actionMovie_.reset();
+    actionPlayer_.clear();
     actionFrame_ = {};
     holdRemaining_ = 0;
-    precedingActionFrame_ = -1;
 }
 
 void PetWindow::returnToIdle()
@@ -571,20 +681,38 @@ void PetWindow::returnToIdle()
 
 void PetWindow::resumeAnimation()
 {
-    if (!movie_) {
+    if (!idlePlayer_.isAnimated()) {
         return;
     }
     if (!movieStarted_) {
-        movie_->start();
+        idlePlayer_.start();
         movieStarted_ = true;
-    } else if (movie_->state() == QMovie::Paused) {
-        movie_->setPaused(false);
+    } else {
+        idlePlayer_.setPaused(false);
     }
 }
 
 void PetWindow::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
+#ifdef Q_OS_WIN
+    if (HWND hwnd = nativeWinHwnd(*this)) {
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        LONG_PTR desired = (exStyle | WS_EX_LAYERED | WS_EX_TOOLWINDOW);
+        if (clickThrough_) {
+            desired |= WS_EX_TRANSPARENT;
+        } else {
+            desired &= ~WS_EX_TRANSPARENT;
+        }
+        if (desired != exStyle) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        }
+        const bool floatNow = (layerMode_ == PetWindowLayerMode::AlwaysOnTop);
+        SetWindowPos(hwnd, floatNow ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+#endif
+    syncAnimationPixelSize();
     if (actionFrame_.isNull()) {
         resumeAnimation();
     } else {
@@ -594,6 +722,8 @@ void PetWindow::showEvent(QShowEvent* event)
 
 void PetWindow::hideEvent(QHideEvent* event)
 {
+    dragFlushTimer_.stop();
+    hasPendingDragTarget_ = false;
     const bool wasDragging = dragMoved_;
     dragMoved_ = false;
     suppressClickRelease_ = false;
@@ -610,11 +740,11 @@ void PetWindow::hideEvent(QHideEvent* event)
     if (wasDragging && dragStateChanged) {
         dragStateChanged(false);
     }
-    if (movie_ && movie_->state() == QMovie::Running) {
-        movie_->setPaused(true);
+    if (idlePlayer_.isRunning()) {
+        idlePlayer_.setPaused(true);
     }
-    if (actionMovie_ && actionMovie_->state() == QMovie::Running) {
-        actionMovie_->setPaused(true);
+    if (actionPlayer_.isRunning()) {
+        actionPlayer_.setPaused(true);
     }
     if (actionHold_.isActive()) {
         holdRemaining_ = qMax(1, actionHold_.remainingTime());
@@ -623,9 +753,35 @@ void PetWindow::hideEvent(QHideEvent* event)
     QWidget::hideEvent(event);
 }
 
+void PetWindow::applyDragMove(const QPoint& nextPos)
+{
+    const QPoint before = pos();
+    if (nextPos != before) {
+        move(nextPos);
+        const QPoint delta = pos() - before;
+        if (!delta.isNull() && draggedBy) {
+            draggedBy(delta);
+        }
+    }
+}
+
+void PetWindow::flushPendingDragMove()
+{
+    if (!hasPendingDragTarget_ || !dragMoved_) {
+        hasPendingDragTarget_ = false;
+        return;
+    }
+    const QPoint target = pendingDragTarget_;
+    hasPendingDragTarget_ = false;
+    dragMoveClock_.restart();
+    applyDragMove(target);
+}
+
 void PetWindow::mousePressEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton) {
+        dragFlushTimer_.stop();
+        hasPendingDragTarget_ = false;
         dragOffset_ = event->globalPosition().toPoint() - frameGeometry().topLeft();
         dragMoved_ = false;
         suppressClickRelease_ = false;
@@ -645,15 +801,31 @@ void PetWindow::mouseMoveEvent(QMouseEvent* event)
             if (started && dragStateChanged) {
                 dragStateChanged(true);
             }
-            const QPoint before = pos();
+            QPoint nextPos = target;
             if (primaryOnly_) {
-                placeAt(target);
-            } else {
-                move(target);
+                if (const auto* screen = QGuiApplication::primaryScreen()) {
+                    const QRect bounds = screen->availableGeometry();
+                    const int maxX = qMax(bounds.left(), bounds.right() - width() + 1);
+                    const int maxY = qMax(bounds.top(), bounds.bottom() - height() + 1);
+                    nextPos = QPoint(qBound(bounds.left(), target.x(), maxX),
+                                     qBound(bounds.top(), target.y(), maxY));
+                }
             }
-            const QPoint delta = pos() - before;
-            if (!delta.isNull() && draggedBy) {
-                draggedBy(delta);
+            // Pace high-polling-rate mice (500-1000Hz) to the active display's refresh interval
+            // so WM_MOUSEMOVE / NSEvent never starves GIF timers or paint events during dragging.
+            const qint64 minDragStepMs = RuntimeProfile::dragStepIntervalMs(screen());
+            if (started || !dragMoveClock_.isValid() || dragMoveClock_.elapsed() >= minDragStepMs) {
+                dragFlushTimer_.stop();
+                hasPendingDragTarget_ = false;
+                dragMoveClock_.restart();
+                applyDragMove(nextPos);
+            } else {
+                pendingDragTarget_ = nextPos;
+                hasPendingDragTarget_ = true;
+                if (!dragFlushTimer_.isActive()) {
+                    const int waitMs = static_cast<int>(qMax<qint64>(1, minDragStepMs - dragMoveClock_.elapsed()));
+                    dragFlushTimer_.start(waitMs);
+                }
             }
         }
         event->accept();
@@ -665,6 +837,8 @@ void PetWindow::mouseMoveEvent(QMouseEvent* event)
 void PetWindow::mouseDoubleClickEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton && doubleClickRequested) {
+        dragFlushTimer_.stop();
+        hasPendingDragTarget_ = false;
         const bool wasDragging = dragMoved_;
         suppressClickRelease_ = true;
         dragMoved_ = false;
@@ -683,6 +857,8 @@ void PetWindow::mouseReleaseEvent(QMouseEvent* event)
 {
     if (event->button() == Qt::LeftButton) {
         if (dragMoved_) {
+            dragFlushTimer_.stop();
+            flushPendingDragMove();
             dragMoved_ = false;
             if (dragStateChanged) {
                 dragStateChanged(false);
@@ -723,3 +899,19 @@ void PetWindow::dropEvent(QDropEvent* event)
         QTimer::singleShot(0, this, [this, path] { importFile(path); });
     }
 }
+
+#ifdef Q_OS_WIN
+bool PetWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
+{
+    if (layerMode_ == PetWindowLayerMode::AlwaysOnTop && message && result) {
+        const auto* msg = static_cast<const MSG*>(message);
+        if (msg->message == WM_MOUSEACTIVATE) {
+            // Keep always-on-top pets interactive right on top of AuraPet dialogs or external apps
+            // without forcing focus onto AuraPet dialogs or stealing focus from the active window.
+            *result = MA_NOACTIVATE;
+            return true;
+        }
+    }
+    return QWidget::nativeEvent(eventType, message, result);
+}
+#endif

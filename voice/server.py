@@ -137,10 +137,19 @@ class QwenSpeech:
             raise ValueError("请解压 Apple Silicon 模型包，或通过 --talker 和 --codec 指定 GGUF。")
         if self.backend == "torch":
             import torch
-            if not torch.cuda.is_available():
-                raise ValueError("CUDA 不可用。请安装支持 NVIDIA CUDA 的 PyTorch，或在 Apple Silicon 使用 GGUF。")
             if not (args.model / "model.safetensors").is_file():
                 raise ValueError("请解压官方 Qwen 模型包，或用 --model 指定模型目录。")
+            self._torch_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            if self._torch_device.startswith("cuda"):
+                if hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+                    self._torch_dtype = torch.bfloat16
+                else:
+                    major, _ = torch.cuda.get_device_capability(0)
+                    self._torch_dtype = torch.float16 if major >= 7 else torch.float32
+            else:
+                self._torch_dtype = torch.float32
+            if self._torch_device == "cpu":
+                print("提示：未检测到可用 CUDA GPU，Qwen3-TTS 将以 CPU 模式运行（首次合成较慢）。", flush=True)
 
         self.slots.append(self._build_slot())
         self._reaper = Thread(target=self._reaper_loop, name="qwen-pool-reaper", daemon=True)
@@ -160,10 +169,9 @@ class QwenSpeech:
                 gguf_codec_path=str(self.args.codec.resolve()),
             )
         else:
-            import torch
             from faster_qwen3_tts import FasterQwen3TTS
             model = FasterQwen3TTS.from_pretrained(
-                str(self.args.model.resolve()), backend="torch", dtype=torch.bfloat16, device="cuda:0",
+                str(self.args.model.resolve()), backend="torch", dtype=self._torch_dtype, device=self._torch_device,
             )
             for name, voice in self.voices.items():
                 prompts[name] = model.model.create_voice_clone_prompt(

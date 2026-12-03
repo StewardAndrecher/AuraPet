@@ -43,6 +43,9 @@ FocusSession::FocusSession(QSettings& settings) : settings_(settings)
     planned_ = qBound<qint64>(0, settings_.value(plannedKey).toLongLong(), maxDuration);
     clock_.setInterval(250);
     connect(&clock_, &QTimer::timeout, this, &FocusSession::refresh);
+    statsSaveTimer_.setSingleShot(true);
+    statsSaveTimer_.setInterval(1500);
+    connect(&statsSaveTimer_, &QTimer::timeout, this, &FocusSession::flushPendingStatistics);
     // Positive values are UTC deadlines. Negative values store a paused time remaining.
     const qint64 saved = settings_.value(timeKey).toLongLong();
     if (saved > 0 && saved <= now() + maxDuration) {
@@ -53,6 +56,11 @@ FocusSession::FocusSession(QSettings& settings) : settings_(settings)
         phase_ = Phase::Paused;
         time_ = -saved;
     }
+}
+
+FocusSession::~FocusSession()
+{
+    flushPendingStatistics();
 }
 
 bool FocusSession::active() const
@@ -89,17 +97,29 @@ void FocusSession::ensureToday()
 
 void FocusSession::saveStatistics()
 {
+    statsSaveTimer_.stop();
+    statsDirty_ = false;
     settings_.setValue(statsDateKey, statsDate_);
     settings_.setValue(focusMsKey, focusMs_);
     settings_.setValue(focusCountKey, focusCount_);
     settings_.setValue(interactionsKey, interactionCount_);
 }
 
+void FocusSession::flushPendingStatistics()
+{
+    if (statsDirty_) {
+        saveStatistics();
+    }
+}
+
 void FocusSession::recordInteraction()
 {
     ensureToday();
     ++interactionCount_;
-    saveStatistics();
+    statsDirty_ = true;
+    if (!statsSaveTimer_.isActive()) {
+        statsSaveTimer_.start();
+    }
     emit statisticsChanged();
 }
 
@@ -173,7 +193,6 @@ void FocusSession::setDoNotDisturb(bool enabled)
     if (doNotDisturb_ != enabled) {
         doNotDisturb_ = enabled;
         settings_.setValue(quietKey, enabled);
-        settings_.sync();
         emit changed();
     }
 }
@@ -183,7 +202,6 @@ void FocusSession::setEndAction(EndAction action)
     if (endAction_ != action) {
         endAction_ = action;
         settings_.setValue(endActionKey, static_cast<int>(action));
-        settings_.sync();
         emit changed();
     }
 }
@@ -241,6 +259,5 @@ void FocusSession::apply(Phase phase, qint64 time)
         }
     }
     displayedSeconds_ = roundedSeconds(remainingMs());
-    settings_.sync();
     emit changed();
 }

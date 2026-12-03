@@ -333,11 +333,28 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
         manager_.setAllFollowSpaces(checked);
     });
 
-    auto* globalTopLayer = displayMenu->addAction(QStringLiteral("保持浮现在最上层"));
-    globalTopLayer->setCheckable(true);
-    globalTopLayer->setToolTip(QStringLiteral("关闭时桌宠处于「活跃窗口下第二层」，仅被当前活跃窗口掩盖，不被旧窗口持续掩盖"));
-    connect(globalTopLayer, &QAction::triggered, this, [this](bool checked) {
-        manager_.setAllAlwaysOnTop(checked);
+    displayMenu->addSeparator();
+    auto* layerHeader = displayMenu->addAction(QStringLiteral("全部桌宠窗口层级"));
+    layerHeader->setEnabled(false);
+    auto* globalLayerGroup = new QActionGroup(displayMenu);
+    auto* globalTopLayer = displayMenu->addAction(QStringLiteral("保持置顶（始终浮现在最上层）"));
+    globalTopLayer->setToolTip(QStringLiteral("桌宠始终浮现在所有窗口上方；点击和拖动桌宠不强抢本应用窗口焦点"));
+    auto* globalNormalLayer = displayMenu->addAction(QStringLiteral("普通窗口（可被新窗口覆盖，点击即置前）"));
+    globalNormalLayer->setToolTip(QStringLiteral("桌宠作为普通桌面窗口，会被新点击的任何窗口（含本应用窗口）覆盖，点击桌宠即可浮现最上层"));
+    auto* globalSecondLayer = displayMenu->addAction(QStringLiteral("活跃窗口下第二层（正常被最上层窗口遮挡）"));
+    globalSecondLayer->setToolTip(QStringLiteral("仅被当前最上层活跃窗口正常遮挡，不被旧窗口持续掩盖"));
+    for (auto* act : {globalTopLayer, globalNormalLayer, globalSecondLayer}) {
+        act->setCheckable(true);
+        globalLayerGroup->addAction(act);
+    }
+    connect(globalLayerGroup, &QActionGroup::triggered, this, [this, globalTopLayer, globalNormalLayer](QAction* selected) {
+        if (selected == globalTopLayer) {
+            manager_.setAllLayerMode(PetWindowLayerMode::AlwaysOnTop);
+        } else if (selected == globalNormalLayer) {
+            manager_.setAllLayerMode(PetWindowLayerMode::Normal);
+        } else {
+            manager_.setAllLayerMode(PetWindowLayerMode::SecondLayer);
+        }
     });
     displayMenu->addSeparator();
 
@@ -360,14 +377,20 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
         act->setCheckable(true);
         displayPolicies->addAction(act);
     }
-    connect(&target, &QMenu::aboutToShow, this, [this, currentDisplay, primaryDisplay, globalFollowSpace, globalTopLayer] {
+    connect(&target, &QMenu::aboutToShow, this,
+            [this, currentDisplay, primaryDisplay, globalFollowSpace, globalTopLayer, globalNormalLayer, globalSecondLayer] {
         const bool primary = manager_.stored().primaryScreenOnly();
         primaryDisplay->setChecked(primary);
         currentDisplay->setChecked(!primary);
         QSignalBlocker b1(globalFollowSpace);
         globalFollowSpace->setChecked(manager_.allFollowSpaces());
+        const auto mode = manager_.uniformLayerMode();
         QSignalBlocker b2(globalTopLayer);
-        globalTopLayer->setChecked(manager_.allAlwaysOnTop());
+        QSignalBlocker b3(globalNormalLayer);
+        QSignalBlocker b4(globalSecondLayer);
+        globalTopLayer->setChecked(mode == PetWindowLayerMode::AlwaysOnTop);
+        globalNormalLayer->setChecked(mode == PetWindowLayerMode::Normal);
+        globalSecondLayer->setChecked(mode == PetWindowLayerMode::SecondLayer);
     });
     connect(displayPolicies, &QActionGroup::triggered, this, [this, primaryDisplay](QAction* selected) {
         manager_.setPrimaryScreenOnly(selected == primaryDisplay);

@@ -31,7 +31,7 @@ SENSEVOICE_TAG_RE = re.compile(r"<\|([^|]+)\|>")
 SENSEVOICE_DIRNAME = "sensevoice-int8-2024-07-17"
 SENSEVOICE_HF_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 SENSEVOICE_DEPS = ("sherpa-onnx", "numpy")
-WHISPER_DEPS = ("faster-whisper",)
+WHISPER_DEPS = ("faster-whisper", "huggingface-hub")
 
 _child = None
 
@@ -199,7 +199,9 @@ def _ensure_venv(cache_dir, name, deps):
 
     if uv:
         if not python_bin.is_file():
-            _run([uv, "venv", "--python", sys.executable, venv_dir], env=env)
+            py_target = "3.11" if sys.version_info >= (3, 13) else sys.executable
+            if _run([uv, "venv", "--python", py_target, venv_dir], env=env, allow_fail=True) != 0:
+                _run([uv, "venv", "--python", sys.executable, venv_dir], env=env)
         installed = False
         for extra in pypi_mirrors:
             if _run([uv, "pip", "install", "--python", python_bin, *extra, *deps], env=env, allow_fail=True) == 0:
@@ -264,6 +266,84 @@ def _ensure_sensevoice_model(cache_dir):
     if not (model_onnx.is_file() and tokens_txt.is_file()):
         raise RuntimeError("SenseVoiceSmall 模型文件不完整，请重试。")
     return model_dir
+
+
+def _whisper_local_dir(cache_dir, model_name):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name).strip("_") or "large-v3-turbo"
+    return cache_dir / "models" / "faster-whisper" / safe
+
+
+def _whisper_model_ready(cache_dir, model_name):
+    local_dir = _whisper_local_dir(cache_dir, model_name)
+    if (local_dir / "model.bin").is_file() and (local_dir / "model.bin").stat().st_size > 50_000_000:
+        return local_dir
+    fw_root = cache_dir / "models" / "faster-whisper"
+    if fw_root.is_dir():
+        for model_bin in fw_root.rglob("model.bin"):
+            if model_bin.is_file() and model_bin.stat().st_size > 50_000_000:
+                if (model_bin.parent / "config.json").is_file():
+                    return model_bin.parent
+    return None
+
+
+def _is_engine_installed(cache_dir, engine, whisper_model):
+    if engine == "sensevoice":
+        venv_dir = cache_dir / "sensevoice-venv"
+        py_bin = _venv_python(venv_dir)
+        stamp = cache_dir / "sensevoice-venv.deps.txt"
+        model_dir = cache_dir / "models" / SENSEVOICE_DIRNAME
+        return (
+            py_bin.is_file()
+            and stamp.is_file()
+            and stamp.read_text(encoding="utf-8") == "\n".join(SENSEVOICE_DEPS)
+            and (model_dir / "model.int8.onnx").is_file()
+            and (model_dir / "model.int8.onnx").stat().st_size > 50_000_000
+            and (model_dir / "tokens.txt").is_file()
+        )
+    if engine == "whisper":
+        venv_dir = cache_dir / "whisper-venv"
+        py_bin = _venv_python(venv_dir)
+        stamp = cache_dir / "whisper-venv.deps.txt"
+        return (
+            py_bin.is_file()
+            and stamp.is_file()
+            and stamp.read_text(encoding="utf-8") == "\n".join(WHISPER_DEPS)
+            and _whisper_model_ready(cache_dir, whisper_model) is not None
+        )
+    return True
+
+
+def _ensure_whisper_model(python_bin, cache_dir, model_name):
+    existing = _whisper_model_ready(cache_dir, model_name)
+    if existing is not None:
+        print(f"已检测到本地 Whisper {model_name} 模型：{existing}", flush=True)
+        return existing
+
+    target_dir = _whisper_local_dir(cache_dir, model_name)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    primary_host = _select_hf_host()
+    hosts = [primary_host, "hf-mirror.com" if primary_host == "huggingface.co" else "huggingface.co"]
+    dl_code = (
+        "import sys\n"
+        "from faster_whisper import download_model\n"
+        "model_name, out_dir = sys.argv[1], sys.argv[2]\n"
+        "path = download_model(model_name, output_dir=out_dir)\n"
+        "print('Whisper 模型已就绪：', path, flush=True)\n"
+    )
+    last_err = None
+    for idx, host in enumerate(hosts):
+        env = os.environ.copy()
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        env["HF_HOME"] = str(cache_dir / "hf")
+        env["HF_ENDPOINT"] = _build_url("https", host, "")
+        print(f"正在下载 Whisper {model_name} 离线模型权重（来源：{host}，约 1.5GB，支持断点续传）…", flush=True)
+        code = _run([python_bin, "-c", dl_code, model_name, str(target_dir)], env=env, allow_fail=True)
+        if code == 0 and _whisper_model_ready(cache_dir, model_name) is not None:
+            return _whisper_model_ready(cache_dir, model_name)
+        last_err = f"下载退出码 {code}"
+        if idx + 1 < len(hosts):
+            print("当前镜像下载失败，自动切换备用镜像源重试…", flush=True)
+    raise RuntimeError(f"下载 Whisper {model_name} 模型失败（{last_err}），请检查网络后重试。")
 
 
 def _wav_duration(raw_bytes):
@@ -449,7 +529,8 @@ def _run_worker_sensevoice(manifest_path, output_path, model_dir):
 
     items = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     model_root = Path(model_dir)
-    threads = max(1, min(6, os.cpu_count() or 2))
+    # Use half of logical cores (clamped 1..6) so desktop pet & OS stay responsive during ASR.
+    threads = max(1, min(6, (os.cpu_count() or 2) // 2))
     print(f"正在加载 SenseVoiceSmall ONNX 模型（{threads} 线程）…", flush=True)
     recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=str(model_root / "model.int8.onnx"),
@@ -499,7 +580,13 @@ def _run_worker_whisper(manifest_path, output_path, model_name, cache_dir):
     from faster_whisper import WhisperModel
 
     items = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    download_root = str(Path(cache_dir) / "models" / "faster-whisper")
+    cache_path = Path(cache_dir)
+    download_root = str(cache_path / "models" / "faster-whisper")
+    local_dir = _whisper_model_ready(cache_path, model_name)
+    model_source = str(local_dir) if local_dir is not None else model_name
+    local_only = local_dir is not None
+
+    cpu_threads = max(1, min(6, (os.cpu_count() or 2) // 2))
     device = "cpu"
     compute_type = "int8"
     if os.name == "nt":
@@ -507,12 +594,47 @@ def _run_worker_whisper(manifest_path, output_path, model_name, cache_dir):
             import ctranslate2
             if ctranslate2.get_cuda_device_count() > 0:
                 device = "cuda"
+                # Prefer int8_float16 on lower-VRAM GPUs (< 5GB free) to prevent OOM
                 compute_type = "float16"
+                smi = shutil.which("nvidia-smi")
+                if smi:
+                    try:
+                        free_mb = int(
+                            subprocess.check_output(
+                                [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                                stderr=subprocess.DEVNULL, text=True, timeout=4,
+                            ).strip().splitlines()[0]
+                        )
+                        if free_mb < 5000:
+                            compute_type = "int8_float16"
+                    except Exception:
+                        pass
         except Exception:
             pass
 
-    print(f"正在加载 Whisper 模型 {model_name}（{device}/{compute_type}，首次需自动下载权重）…", flush=True)
-    model = WhisperModel(model_name, device=device, compute_type=compute_type, download_root=download_root)
+    print(
+        f"正在加载 Whisper 模型 {model_name}（{device}/{compute_type}"
+        f"{'，本地离线权重' if local_only else '，首次需自动下载权重'}）…",
+        flush=True,
+    )
+    try:
+        model = WhisperModel(
+            model_source, device=device, compute_type=compute_type,
+            cpu_threads=cpu_threads,
+            download_root=download_root, local_files_only=local_only,
+        )
+    except Exception as exc:
+        if device == "cuda":
+            print(f"提示：CUDA 加速加载失败（{exc}），自动降级为 CPU int8 模式（{cpu_threads} 线程）继续识别…", flush=True)
+            device = "cpu"
+            compute_type = "int8"
+            model = WhisperModel(
+                model_source, device=device, compute_type=compute_type,
+                cpu_threads=cpu_threads,
+                download_root=download_root, local_files_only=local_only,
+            )
+        else:
+            raise
 
     results = []
     failed = []
@@ -559,7 +681,9 @@ def main():
     parser.add_argument("--role")
     parser.add_argument("--engine", choices=("sensevoice", "whisper", "cloud"), default="sensevoice")
     parser.add_argument("--cache", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--install-only", action="store_true")
     parser.add_argument("--only-missing", action="store_true")
     parser.add_argument("--api-url", default="")
     parser.add_argument("--api-model", default="whisper-1")
@@ -573,8 +697,39 @@ def main():
         _run_worker_whisper(args.manifest, args.output, args.whisper_model, args.cache)
         return
 
-    if not args.database or not args.role:
-        raise ValueError("必须指定 --database 和 --role。")
+    cache_dir = (
+        args.cache or (args.database.parent / "voice-asr" / "runtime" if args.database else Path.cwd() / "voice-asr" / "runtime")
+    ).resolve()
+
+    if args.status:
+        installed = _is_engine_installed(cache_dir, args.engine, args.whisper_model)
+        print(json.dumps({
+            "engine": args.engine,
+            "installed": installed,
+            "cache": str(cache_dir),
+        }, ensure_ascii=False), flush=True)
+        return
+
+    if args.install_only:
+        if args.engine == "cloud":
+            print("云端转写 API 无需本地安装。", flush=True)
+            return
+        if args.engine == "sensevoice":
+            print("[1/2] 正在初始化 SenseVoiceSmall 隔离 Python 环境…", flush=True)
+            _ensure_venv(cache_dir, "sensevoice-venv", SENSEVOICE_DEPS)
+            print("[2/2] 正在下载 SenseVoiceSmall 本地离线模型…", flush=True)
+            _ensure_sensevoice_model(cache_dir)
+            print("SenseVoiceSmall 本地离线识别引擎安装完成！现在可以直接点击「自动识别台词」。", flush=True)
+        else:
+            print(f"[1/2] 正在初始化 Whisper ({args.whisper_model}) 隔离 Python 环境…", flush=True)
+            python_bin = _ensure_venv(cache_dir, "whisper-venv", WHISPER_DEPS)
+            print(f"[2/2] 正在下载 Whisper {args.whisper_model} 离线模型…", flush=True)
+            _ensure_whisper_model(python_bin, cache_dir, args.whisper_model)
+            print(f"Whisper {args.whisper_model} 本地离线识别引擎安装完成！现在可以直接点击「自动识别台词」。", flush=True)
+        return
+
+    if not args.database or not args.role or not args.output:
+        raise ValueError("必须指定 --database、--role 和 --output。")
 
     items = _load_records(args.database, args.role, args.only_missing)
     if not items:
@@ -597,7 +752,6 @@ def main():
         print(f"云端识别完成：成功 {len(results)} 段，失败 {len(failed)} 段。", flush=True)
         return
 
-    cache_dir = (args.cache or (args.database.parent / "voice-asr" / "runtime")).resolve()
     with TemporaryDirectory(prefix="aurapet-asr-") as tmp:
         tmp_dir = Path(tmp)
         manifest = []
@@ -626,6 +780,7 @@ def main():
             ])
         else:
             python_bin = _ensure_venv(cache_dir, "whisper-venv", WHISPER_DEPS)
+            _ensure_whisper_model(python_bin, cache_dir, args.whisper_model)
             hf_host = _select_hf_host()
             env = os.environ.copy()
             env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

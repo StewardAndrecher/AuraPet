@@ -1,41 +1,68 @@
 #include "app_diagnostics.h"
 #include "app_updater.h"
 #include "archive_sdk.h"
+#include "background_network.h"
+#include "chat_session.h"
 #include "desktop_application.h"
+#include "focus_session.h"
 #include "overlay_interaction.h"
+#include "pet_animation_player.h"
+#include "pet_asset.h"
+#include "pet_chat_overlay.h"
+#include "pet_keybindings.h"
+#include "pet_window.h"
 #include "random_speech.h"
+#include "role_library_dialog.h"
 #include "role_package.h"
+#include "runtime_profile.h"
+#include "speech_bubble.h"
+#include "speech_playback.h"
+#include "voice_backends.h"
+#include "voice_training.h"
 
 #include <QBuffer>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QGuiApplication>
+#include <QHostAddress>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLocalServer>
 #include <QProcess>
 #include <QSet>
+#include <QSettings>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QtConcurrentRun>
 
+#include <functional>
+
+#ifdef Q_OS_WIN
+#include "win_window_layer.h"
+#include <QDialog>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifdef Q_OS_MACOS
 #include "chat_credentials.h"
-#include "chat_session.h"
 #include "frame_sequence.h"
 #include "mac_window_layer.h"
-#include "pet_asset.h"
 #include "pet_flock.h"
 #include "pet_motion_rules.h"
-#include "pet_window.h"
 #include "role_actions.h"
 #include "role_library_dialog.h"
 #include "settings_store.h"
 #include "space_transit.h"
-#include "speech_bubble.h"
 #include "speech_playback.h"
 #include "speech_text.h"
 #include <QCheckBox>
@@ -44,7 +71,6 @@
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QRegularExpression>
-#include <QSettings>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -75,6 +101,24 @@ QByteArray image()
     QBuffer buffer(&bytes);
     expect(buffer.open(QIODevice::WriteOnly) && png.save(&buffer, "PNG"), QStringLiteral("PNG fixture"));
     return bytes;
+}
+
+bool waitUntil(const std::function<bool()>& ready, int timeoutMs = 2000)
+{
+    if (ready()) {
+        return true;
+    }
+    QEventLoop loop;
+    QTimer check;
+    QObject::connect(&check, &QTimer::timeout, &loop, [&] {
+        if (ready()) {
+            loop.quit();
+        }
+    });
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    check.start(10);
+    loop.exec();
+    return ready();
 }
 
 void testStorage(const QString& root)
@@ -280,6 +324,36 @@ void testInstance(DesktopApplication& app, const QString& root)
            QStringLiteral("Second process failed to route the file to the original instance"));
 }
 
+void testUnifiedLocalTtsModules(const QString& root)
+{
+    for (const auto id : {SpeechBackendId::QwenLocal, SpeechBackendId::GptSovits}) {
+        const auto* desc = findSpeechBackend(id);
+        expect(desc != nullptr && desc->isLocalManaged && desc->defaultPort > 0
+                   && !desc->setupScriptName.isEmpty() && !desc->variants.isEmpty(),
+               QStringLiteral("Local TTS backend descriptor incomplete"));
+        const auto installInfo = detectLocalTtsInstallation(id);
+        expect(installInfo.managedSupported && !installInfo.installDir.isEmpty() && !installInfo.statusText.isEmpty(),
+               QStringLiteral("Local TTS installation detection returned incomplete metadata"));
+        const QString scriptPath = locateBundledVoiceScript(desc->setupScriptName, root);
+        expect(!scriptPath.isEmpty() && QFile::exists(scriptPath),
+               QStringLiteral("Bundled voice setup script was not resolved: ") + desc->setupScriptName);
+    }
+    const auto* sysDesc = findSpeechBackend(SpeechBackendId::SystemVoice);
+    expect(sysDesc != nullptr && !sysDesc->isLocalManaged,
+           QStringLiteral("SystemVoice should not be marked as a managed local model"));
+
+    const QUrl qwenLocal = normalizeSpeechBackendUrl(SpeechBackendId::QwenLocal, QStringLiteral("localhost:17860"));
+    expect(qwenLocal.isValid() && qwenLocal.host() == QStringLiteral("127.0.0.1")
+               && qwenLocal.path() == QStringLiteral("/v1/audio/speech"),
+           QStringLiteral("Qwen endpoint normalization failed"));
+    expect(normalizeSpeechBackendUrl(SpeechBackendId::QwenLocal, QStringLiteral("http://example.invalid:17860")).isEmpty(),
+           QStringLiteral("Qwen endpoint accepted insecure remote HTTP"));
+
+    const QUrl gsvLocal = normalizeSpeechBackendUrl(SpeechBackendId::GptSovits, QStringLiteral("localhost:9880/tts/"));
+    expect(gsvLocal.isValid() && gsvLocal.host() == QStringLiteral("127.0.0.1") && gsvLocal.path().isEmpty(),
+           QStringLiteral("GPT-SoVITS endpoint normalization failed"));
+}
+
 #ifdef Q_OS_MACOS
 void testChatPrivacy(const QString& root)
 {
@@ -462,24 +536,6 @@ public:
     bool playing = false;
     qreal fraction = 0;
 };
-
-bool waitUntil(const std::function<bool()>& ready, int timeoutMs = 2000)
-{
-    if (ready()) {
-        return true;
-    }
-    QEventLoop loop;
-    QTimer check;
-    QObject::connect(&check, &QTimer::timeout, &loop, [&] {
-        if (ready()) {
-            loop.quit();
-        }
-    });
-    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
-    check.start(10);
-    loop.exec();
-    return ready();
-}
 
 void testLocalKey()
 {
@@ -1056,10 +1112,15 @@ void testWindowSpaceAndLayerPolicy()
                QStringLiteral("Child overlays must retain MoveToActiveSpace so showing hidden panels never switches Spaces"));
         expect(!macWindowJoinsAllSpaces(petA) && !macWindowJoinsAllSpaces(petB) && !macWindowJoinsAllSpaces(overlayA),
                QStringLiteral("Normal-desktop pets and overlays must not set CanJoinAllSpaces"));
+        expect(!macWindowHasShadow(petA) && !macWindowHasShadow(petB) && !macWindowHasShadow(overlayA),
+               QStringLiteral("Translucent pet and overlay windows must disable native macOS drop shadow to prevent drag/animation stutter"));
         expect(macWindowNativeLevel(petA) > macWindowNativeLevel(petB) && macWindowNativeLevel(petB) == 0,
                QStringLiteral("Native window levels did not separate topmost vs second-layer pets"));
         expect(macWindowNativeLevel(overlayA) == macWindowNativeLevel(petA),
                QStringLiteral("Companion overlay level did not match topmost pet"));
+
+        coordinator.setPetDragging(petA, true);
+        coordinator.setPetDragging(petA, false);
 
         // Verify hidden PetTether aim overlay stays MoveToActiveSpace | Managed across Space relocation
         QWidget tetherOverlay(&petA, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
@@ -1561,6 +1622,433 @@ void testEngineeringResilienceAndObservability(const QString& root)
     }, 2000), QStringLiteral("Retried chat exchange did not persist cleanly once"));
 }
 #endif
+void testSurfaceBackendDecoupling(const QString& root)
+{
+    // 1. FocusSession debounces interaction stats writes off the click frame and flushes cleanly
+    {
+        QSettings settings(QDir(root).filePath(QStringLiteral("focus-debounce.ini")), QSettings::IniFormat);
+        FocusSession focus(settings);
+        focus.recordInteraction();
+        focus.recordInteraction();
+        expect(focus.todayLabel().contains(QStringLiteral("互动 2 次")),
+               QStringLiteral("In-memory interaction counter did not update immediately on click"));
+        expect(settings.value(QStringLiteral("companion/today/interactions"), 0).toInt() == 0,
+               QStringLiteral("Interaction click wrote synchronously to QSettings instead of debouncing"));
+        focus.flushPendingStatistics();
+        expect(settings.value(QStringLiteral("companion/today/interactions"), 0).toInt() == 2,
+               QStringLiteral("Flushed interaction count did not persist to QSettings"));
+    }
+
+    // 2. Keybinding cache invalidates properly on save / clear / reset
+    {
+        QSettings settings(QDir(root).filePath(QStringLiteral("keybind-cache.ini")), QSettings::IniFormat);
+        const QKeyEvent defaultLock(QEvent::KeyPress, Qt::Key_L, Qt::NoModifier);
+        expect(matchPetKeyEvent(settings, defaultLock) == PetActionId::ToggleLockInPlace,
+               QStringLiteral("Cached keybinding lookup failed for default lock shortcut"));
+
+        PetActionBinding custom;
+        custom.primary = QKeySequence(Qt::Key_K);
+        savePetKeybinding(settings, PetActionId::ToggleLockInPlace, custom);
+        const QKeyEvent customLock(QEvent::KeyPress, Qt::Key_K, Qt::NoModifier);
+        expect(!matchPetKeyEvent(settings, defaultLock).has_value()
+               && matchPetKeyEvent(settings, customLock) == PetActionId::ToggleLockInPlace,
+               QStringLiteral("Keybinding cache did not invalidate after savePetKeybinding"));
+
+        clearAllPetKeybindings(settings);
+        expect(!matchPetKeyEvent(settings, customLock).has_value(),
+               QStringLiteral("Keybinding cache did not invalidate after clearAllPetKeybindings"));
+
+        resetAllPetKeybindings(settings);
+        expect(matchPetKeyEvent(settings, defaultLock) == PetActionId::ToggleLockInPlace,
+               QStringLiteral("Keybinding cache did not invalidate after resetAllPetKeybindings"));
+    }
+
+    // 3. ChatSession::setRole with knownRoleName + async organize() on on-disk SQLite DB
+    {
+        QString err;
+        RoleLibrary library;
+        const QString dbPath = QDir(root).filePath(QStringLiteral("organize-async.sqlite3"));
+        expect(library.open(dbPath, err), err);
+        const QString roleId = library.add(QStringLiteral("AsyncPet"), image(), err);
+        expect(!roleId.isEmpty(), err);
+
+        QSettings settings(QDir(root).filePath(QStringLiteral("organize-async.ini")), QSettings::IniFormat);
+        const QString endpoint = QStringLiteral("http://127.0.0.1:1/v1/chat/completions");
+        settings.setValue(ChatSettings::baseUrlSetting, QStringLiteral("http://127.0.0.1:1/v1"));
+        settings.setValue(ChatSettings::modelSetting, QStringLiteral("stub"));
+        settings.setValue(ChatSettings::consentEndpointSetting, endpoint);
+        settings.setValue(ChatSettings::usesKeySetting, false);
+
+        ChatSession chat(library, settings);
+        chat.setRole(roleId, true, QStringLiteral("KnownRoleName"));
+        expect(chat.roleName() == QStringLiteral("KnownRoleName"),
+               QStringLiteral("ChatSession::setRole did not adopt knownRoleName directly"));
+
+        // Manual organize with no history must return immediately via background worker without blocking UI
+        QString lastStatus;
+        QObject::connect(&chat, &ChatSession::summaryStatusChanged, &chat, [&](const QString& status) {
+            lastStatus = status;
+        });
+        chat.organize(true);
+        expect(waitUntil([&] {
+            return lastStatus.contains(QStringLiteral("至少保留最近 8 轮对话"));
+        }, 2500), QStringLiteral("Async ChatSession::organize did not report empty-batch status cleanly"));
+    }
+
+    // 4. PetWindow frame caching & SpeechBubble translation path stability
+    {
+        QString err;
+        auto asset = decodePetAsset(image(), err);
+        expect(asset.has_value(), err);
+        PetWindow pet;
+        pet.setAsset(std::move(*asset), 100);
+        pet.placeAt(QPoint(320, 320), false);
+        const QPixmap rendered = pet.grab();
+        expect(!rendered.isNull(), QStringLiteral("PetWindow cached paint failed to render"));
+
+        SpeechBubble bubble(&pet);
+        bubble.beginReply();
+        bubble.setMessage(QStringLiteral("拖动桌宠时气泡保持顺滑跟随"));
+        const QRect workArea(0, 0, 1280, 800);
+        bubble.place(workArea, pet.frameGeometry(), pet.frameGeometry());
+        const QPoint p1 = bubble.pos();
+        const QPoint petStart = pet.pos();
+        pet.placeAt(petStart + QPoint(60, 40), false);
+        const QPoint actualDelta = pet.pos() - petStart;
+        bubble.place(workArea, pet.frameGeometry(), pet.frameGeometry());
+        const QPoint p2 = bubble.pos();
+        expect(p2 - p1 == actualDelta,
+               QStringLiteral("SpeechBubble pure translation did not track pet movement accurately"));
+    }
+
+    // 5. Off-main-thread PetAnimationPlayer: async decode, looping, seamless resize, one-shot finish
+    {
+        // Minimal valid 2-frame 1x1 animated GIF89a (50ms per frame)
+        const QByteArray twoFrameGif = QByteArray::fromHex(
+            "47494638396101000100800000ffffff00000021ff0b4e45545343415045322e300301000000"
+            "21f90400050000002c0000000001000100000202440100"
+            "21f90400050000002c00000000010001000002024c01003b");
+        QString assetErr;
+        auto gifAsset = decodePetAsset(twoFrameGif, assetErr);
+        expect(gifAsset.has_value() && gifAsset->movie != nullptr,
+               QStringLiteral("2-frame GIF fixture decode failed: ") + assetErr);
+
+        PetAnimationPlayer player;
+        int readyCount = 0;
+        bool sawFrame1 = false;
+        QObject::connect(&player, &PetAnimationPlayer::frameReady, &player, [&] {
+            ++readyCount;
+            if (player.currentFrameIndex() == 1) {
+                sawFrame1 = true;
+            }
+        });
+        player.load(gifAsset->source, gifAsset->firstFrame, QSize(32, 32), 1.0, false, true);
+        expect(player.isAnimated(), QStringLiteral("PetAnimationPlayer did not detect animated GIF"));
+        expect(!player.currentPixmap().isNull(), QStringLiteral("PetAnimationPlayer must have fallback frame immediately"));
+        player.start();
+        expect(waitUntil([&] { return player.frameCount() == 2 && sawFrame1 && readyCount >= 2; }, 2500),
+               QStringLiteral("PetAnimationPlayer did not decode and advance frames off main thread"));
+        expect(player.currentPixmap().size() == QSize(32, 32),
+               QStringLiteral("PetAnimationPlayer did not scale frame to requested targetPixels"));
+
+        // Seamless resize must preserve playback without going blank
+        player.setTargetPixels(QSize(48, 48), 1.0);
+        expect(!player.currentPixmap().isNull(), QStringLiteral("Seamless resize cleared visible frame"));
+        expect(waitUntil([&] { return player.currentPixmap().size() == QSize(48, 48); }, 2500),
+               QStringLiteral("Seamless resize did not swap to new target resolution"));
+
+        // One-shot mode must emit finished() cleanly
+        PetAnimationPlayer oneShot;
+        bool finished = false;
+        QObject::connect(&oneShot, &PetAnimationPlayer::finished, &oneShot, [&] { finished = true; });
+        oneShot.load(gifAsset->source, gifAsset->firstFrame, QSize(24, 24), 1.0, true, false);
+        oneShot.start();
+        expect(waitUntil([&] { return finished; }, 2500),
+               QStringLiteral("One-shot PetAnimationPlayer did not emit finished()"));
+
+        // PetWindow animated asset + action playback + click-through / always-on-top toggles
+        PetWindow animatedPet;
+        animatedPet.setAsset(std::move(*gifAsset), 120);
+        animatedPet.show();
+        animatedPet.setClickThrough(true);
+        expect(animatedPet.clickThrough(), QStringLiteral("PetWindow::setClickThrough(true) did not stick"));
+        animatedPet.setClickThrough(false);
+        expect(!animatedPet.clickThrough(), QStringLiteral("PetWindow::setClickThrough(false) did not stick"));
+        animatedPet.setAlwaysOnTop(false);
+        animatedPet.setAlwaysOnTop(true);
+        auto actionAsset = decodePetAsset(twoFrameGif, assetErr);
+        expect(actionAsset.has_value(), assetErr);
+        animatedPet.playAction(std::move(*actionAsset), 100);
+        expect(!animatedPet.grab().isNull(), QStringLiteral("PetWindow failed to render animated action"));
+        animatedPet.hide();
+    }
+
+    // 6. Dedicated BackgroundNetwork thread: non-blocking POST + streaming POST + cancel
+    {
+        QTcpServer server;
+        if (server.listen(QHostAddress::LocalHost)) {
+            QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+                auto* socket = server.nextPendingConnection();
+                QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket, req = QByteArray{}]() mutable {
+                    req += socket->readAll();
+                    const int headEnd = req.indexOf("\r\n\r\n");
+                    if (headEnd < 0) {
+                        return;
+                    }
+                    const QByteArray payload = "{\"ok\":true}";
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                  + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+                    socket->disconnectFromHost();
+                });
+            });
+
+            const QUrl url(QStringLiteral("http://127.0.0.1:%1/ping").arg(server.serverPort()));
+            bool done = false;
+            BackgroundNetwork::HttpResponse resp;
+            BackgroundNetwork::post(url, "{\"hello\":1}",
+                                    {{"Content-Type", "application/json"}},
+                                    3000, true, 16384,
+                                    [&](const BackgroundNetwork::HttpResponse& r) {
+                                        resp = r;
+                                        done = true;
+                                    });
+            expect(waitUntil([&] { return done; }, 3000),
+                   QStringLiteral("BackgroundNetwork::post timed out"));
+            expect(resp.statusCode == 200 && resp.body == QByteArray("{\"ok\":true}"),
+                   QStringLiteral("BackgroundNetwork::post returned unexpected response"));
+
+            bool streamDone = false;
+            QByteArray streamed;
+            BackgroundNetwork::postStream(url, "{\"stream\":1}",
+                                          {{"Content-Type", "application/json"}},
+                                          3000, true, 16384,
+                                          [&](const QByteArray& chunk, int, const QByteArray&) {
+                                              streamed += chunk;
+                                          },
+                                          [&](const BackgroundNetwork::HttpResponse& r) {
+                                              streamDone = (r.statusCode == 200);
+                                          });
+            expect(waitUntil([&] { return streamDone; }, 3000) && streamed == QByteArray("{\"ok\":true}"),
+                   QStringLiteral("BackgroundNetwork::postStream did not stream response cleanly"));
+        }
+    }
+
+#ifdef Q_OS_WIN
+    // 7. Windows window-layer coordinator & non-blocking Win32 audio backend lifecycle
+    {
+        QString err;
+        auto asset = decodePetAsset(image(), err);
+        expect(asset.has_value(), err);
+        PetWindow pet;
+        pet.setAsset(std::move(*asset), 100);
+        WinWindowLayerCoordinator coordinator;
+        coordinator.registerPet(pet, true);
+        pet.show();
+        if (QGuiApplication::platformName() == QLatin1String("windows")) {
+            expect(winWindowHasToolStyle(pet), QStringLiteral("Windows PetWindow missing WS_EX_TOOLWINDOW"));
+            expect(winWindowIsTopmost(pet), QStringLiteral("Windows always-on-top PetWindow missing WS_EX_TOPMOST"));
+        }
+        coordinator.updatePetPolicy(pet, false);
+        coordinator.syncNow();
+        if (QGuiApplication::platformName() == QLatin1String("windows")) {
+            expect(!winWindowIsTopmost(pet), QStringLiteral("Windows second-layer PetWindow still has WS_EX_TOPMOST"));
+        }
+        coordinator.setPetDragging(pet, true);
+        coordinator.setPetDragging(pet, false);
+        coordinator.setPetInteracting(pet, true);
+        coordinator.setPetInteracting(pet, false);
+        coordinator.syncNow();
+        coordinator.unregisterPet(pet);
+        pet.hide();
+
+        auto pcm = makePcmOutput();
+        expect(pcm != nullptr, QStringLiteral("Windows PCM output factory returned null"));
+        expect(pcm->playedFrames() == 0, QStringLiteral("Fresh Windows PCM output should start at 0 frames"));
+        pcm->reset();
+
+        auto sysSpeech = makeSystemSpeechOutput();
+        expect(sysSpeech != nullptr && !sysSpeech->active(),
+               QStringLiteral("Windows system speech output failed to initialize cleanly"));
+        sysSpeech->reset();
+    }
+#endif
+
+    // 8. Local ASR engine installation status detection (SenseVoiceSmall / Whisper / Cloud)
+    {
+        const QString asrRoot = QDir(root).filePath(QStringLiteral("asr-detect"));
+        expect(QDir().mkpath(asrRoot), QStringLiteral("Create ASR detect temp dir"));
+        VoiceTraining vt(asrRoot);
+        expect(vt.isLocalAsrEngineInstalled(AsrEngine::CloudApi),
+               QStringLiteral("Cloud ASR must always report installed"));
+        expect(!vt.isLocalAsrEngineInstalled(AsrEngine::SenseVoiceOnnx),
+               QStringLiteral("Empty data dir must report SenseVoiceSmall not installed"));
+        expect(!vt.isLocalAsrEngineInstalled(AsrEngine::FasterWhisperTurbo),
+               QStringLiteral("Empty data dir must report Whisper not installed"));
+        expect(!vt.installingAsr(), QStringLiteral("Fresh VoiceTraining must not report installingAsr"));
+    }
+
+    // 9. Hardware-adaptive RuntimeProfile (RAM-scaled GIF cache, refresh-rate-scaled pacing, env override)
+    {
+        expect(RuntimeProfile::systemMemoryMiB() >= 1024,
+               QStringLiteral("RuntimeProfile::systemMemoryMiB returned invalid value"));
+        expect(RuntimeProfile::logicalCpuCount() >= 1,
+               QStringLiteral("RuntimeProfile::logicalCpuCount returned invalid value"));
+        expect(RuntimeProfile::animationDecodeThreads() >= 1 && RuntimeProfile::animationDecodeThreads() <= 2,
+               QStringLiteral("RuntimeProfile::animationDecodeThreads out of lean bounds"));
+        const qint64 defaultBudget = RuntimeProfile::gifCacheBudgetBytes();
+        expect(defaultBudget >= 32LL * 1024 * 1024 && defaultBudget <= 96LL * 1024 * 1024,
+               QStringLiteral("Default GIF cache budget out of adaptive bounds"));
+        expect(RuntimeProfile::gifStreamRingCapacity() >= 6 && RuntimeProfile::gifStreamRingCapacity() <= 10,
+               QStringLiteral("GIF stream ring capacity out of adaptive bounds"));
+        expect(RuntimeProfile::gifMaxFullCachedFrames() >= 300 && RuntimeProfile::gifMaxFullCachedFrames() <= 600,
+               QStringLiteral("GIF max full cached frames out of adaptive bounds"));
+        const int dragMs = RuntimeProfile::dragStepIntervalMs(nullptr);
+        const int motionMs = RuntimeProfile::motionFrameIntervalMs(nullptr);
+        expect(dragMs >= 6 && dragMs <= 16,
+               QStringLiteral("Adaptive drag step interval out of bounds"));
+        expect(motionMs >= 8 && motionMs <= 33,
+               QStringLiteral("Adaptive motion frame interval out of bounds"));
+
+        const QByteArray prevOverride = qgetenv("AURAPET_GIF_CACHE_MB");
+        qputenv("AURAPET_GIF_CACHE_MB", "48");
+        expect(RuntimeProfile::gifCacheBudgetBytes() == 48LL * 1024 * 1024,
+               QStringLiteral("AURAPET_GIF_CACHE_MB env override did not apply"));
+        qputenv("AURAPET_GIF_CACHE_MB", "9999");
+        expect(RuntimeProfile::gifCacheBudgetBytes() == 256LL * 1024 * 1024,
+               QStringLiteral("AURAPET_GIF_CACHE_MB env override did not clamp upper bound"));
+        if (prevOverride.isEmpty()) {
+            qunsetenv("AURAPET_GIF_CACHE_MB");
+        } else {
+            qputenv("AURAPET_GIF_CACHE_MB", prevOverride);
+        }
+    }
+
+    // 10. PetWindow non-activating show, RoleLibrary focus helper, and TTS waiting bubble cue
+    {
+        PetWindow nonActivatingPet;
+        expect(nonActivatingPet.testAttribute(Qt::WA_ShowWithoutActivating),
+               QStringLiteral("PetWindow must have Qt::WA_ShowWithoutActivating to avoid stealing dialog focus"));
+        expect(!focusOpenRoleLibrary(),
+               QStringLiteral("focusOpenRoleLibrary should return false when no library dialog is open"));
+
+        SpeechBubble waitBubble(&nonActivatingPet);
+        waitBubble.beginReply();
+        waitBubble.setThinking(true, QStringLiteral("正在合成语音…"));
+        waitBubble.place(QRect(0, 0, 1280, 800), QRect(400, 400, 140, 140), QRect(400, 400, 140, 140));
+        expect(waitBubble.isThinking() && waitBubble.width() >= 128,
+               QStringLiteral("SpeechBubble voice-synthesis waiting cue did not size properly"));
+    }
+
+    // 11. Non-AI speech waiting feedback & in-flight duplicate request guard (user-triggered & autonomous)
+    {
+        QTcpServer holdServer;
+        expect(holdServer.listen(QHostAddress::LocalHost, 0), QStringLiteral("Cannot start local TTS stub server"));
+
+        RoleLibrary memLib;
+        QString err;
+        expect(memLib.open(QStringLiteral(":memory:"), err), QStringLiteral("Cannot open in-memory RoleLibrary"));
+        QSettings noAiSettings(QDir(root).filePath(QStringLiteral("no-ai-speech.ini")), QSettings::IniFormat);
+        noAiSettings.clear();
+        noAiSettings.setValue(QStringLiteral("speech/enabled"), true);
+        saveSpeechBackend(noAiSettings, SpeechBackendId::QwenLocal);
+        saveSpeechBackendEndpoint(noAiSettings, SpeechBackendId::QwenLocal,
+                                  QStringLiteral("http://127.0.0.1:%1").arg(holdServer.serverPort()));
+        noAiSettings.sync();
+
+        ChatSession noAiChat(memLib, noAiSettings);
+        noAiChat.setRole(RoleLibrary::builtInId(), false, RoleLibrary::builtInName());
+        SpeechPlayback localVoice(noAiSettings);
+        PetWindow pet;
+        pet.resize(140, 140);
+        pet.show();
+        PetChatOverlay overlay(pet, noAiChat, &localVoice);
+
+        int ackCount = 0;
+        int waitOnCount = 0;
+        int waitOffCount = 0;
+        QObject::connect(&overlay, &PetChatOverlay::interactionSent, &pet, [&] { ++ackCount; });
+        QObject::connect(&overlay, &PetChatOverlay::waitingStateChanged, &pet, [&](bool waiting) {
+            if (waiting) {
+                ++waitOnCount;
+            } else {
+                ++waitOffCount;
+            }
+        });
+
+        // Double-click random speech without AI API: must trigger both waiting state AND pet ack!
+        overlay.sayRandom(QStringLiteral("博士，我在这里。"), {}, true);
+        expect(waitOnCount == 1 && ackCount == 1 && overlay.isWaitingReply() && localVoice.busy(),
+               QStringLiteral("User-triggered non-AI random speech must emit waitingStateChanged(true) and interactionSent()"));
+        // Rapid consecutive double-clicks while auto-speech is already in flight must be ignored (never cancel/re-request)
+        overlay.sayRandom(QStringLiteral("第二条重复请求。"), {}, true);
+        overlay.sayRandom(QStringLiteral("第三条重复请求。"), {}, true);
+        expect(waitOnCount == 1 && waitOffCount == 0 && ackCount == 1 && overlay.isWaitingReply() && localVoice.busy(),
+               QStringLiteral("In-flight auto-speech must ignore subsequent rapid sayRandom requests without cancelling"));
+        overlay.reset();
+        expect(waitOffCount == 1 && !overlay.isWaitingReply(),
+               QStringLiteral("Resetting overlay must emit waitingStateChanged(false)"));
+
+        // Autonomous random speech without AI API: must trigger waiting state WITHOUT false interactionSent()
+        overlay.sayRandom(QStringLiteral("稍微休息一下吧。"), {}, false);
+        expect(waitOnCount == 2 && ackCount == 1 && overlay.isWaitingReply(),
+               QStringLiteral("Autonomous non-AI speech with TTS must emit waitingStateChanged(true) without interactionSent()"));
+        overlay.dismissProactiveSpeech();
+        expect(waitOffCount == 2 && !overlay.isWaitingReply(),
+               QStringLiteral("dismissProactiveSpeech must clear waiting feedback"));
+        pet.hide();
+    }
+
+    // 12. 3-mode PetWindowLayerMode persistence (AlwaysOnTop / Normal / SecondLayer)
+    {
+        PetWindow modePet;
+        expect(modePet.layerMode() == PetWindowLayerMode::AlwaysOnTop && modePet.alwaysOnTop(),
+               QStringLiteral("PetWindow should default to AlwaysOnTop"));
+        modePet.setLayerMode(PetWindowLayerMode::Normal);
+        expect(modePet.layerMode() == PetWindowLayerMode::Normal && !modePet.alwaysOnTop(),
+               QStringLiteral("PetWindow failed to switch to Normal mode"));
+        modePet.setLayerMode(PetWindowLayerMode::SecondLayer);
+        expect(modePet.layerMode() == PetWindowLayerMode::SecondLayer && !modePet.alwaysOnTop(),
+               QStringLiteral("PetWindow failed to switch to SecondLayer mode"));
+    }
+
+#ifdef Q_OS_WIN
+    // 13. Windows 3-mode layer policy: AlwaysOnTop never yields to own dialogs; Normal & SecondLayer are non-topmost
+    if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+        WinWindowLayerCoordinator coordinator;
+        PetWindow pet;
+        pet.resize(120, 120);
+        pet.move(80, 80);
+        pet.show();
+        coordinator.registerPet(pet, PetWindowLayerMode::AlwaysOnTop);
+
+        QDialog ownDialog;
+        ownDialog.resize(260, 180);
+        ownDialog.move(320, 120);
+        ownDialog.show();
+        ownDialog.activateWindow();
+        QCoreApplication::processEvents();
+        coordinator.syncNow();
+
+        const HWND petHwnd = reinterpret_cast<HWND>(pet.winId());
+        expect((GetWindowLongPtrW(petHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0,
+               QStringLiteral("AlwaysOnTop pet must remain WS_EX_TOPMOST even when an AuraPet QDialog is open/active"));
+
+        coordinator.updatePetPolicy(pet, PetWindowLayerMode::Normal);
+        coordinator.syncNow();
+        expect((GetWindowLongPtrW(petHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0,
+               QStringLiteral("Normal pet must not have WS_EX_TOPMOST"));
+
+        coordinator.updatePetPolicy(pet, PetWindowLayerMode::SecondLayer);
+        coordinator.syncNow();
+        expect((GetWindowLongPtrW(petHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0,
+               QStringLiteral("SecondLayer pet must not have WS_EX_TOPMOST"));
+
+        ownDialog.hide();
+        coordinator.unregisterPet(pet);
+        pet.hide();
+    }
+#endif
+}
 }
 
 int main(int argc, char** argv)
@@ -1647,6 +2135,8 @@ int main(int argc, char** argv)
     testStorage(fixture.path());
     testPackages(fixture.path());
     testRandomSpeech(fixture.path());
+    testUnifiedLocalTtsModules(fixture.path());
+    testSurfaceBackendDecoupling(fixture.path());
     testInstance(app, fixture.path());
 #ifdef Q_OS_MACOS
     testChatPrivacy(fixture.path());

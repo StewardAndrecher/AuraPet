@@ -7,11 +7,11 @@
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDialog>
-#include <QEventLoop>
-#include <QPointer>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -19,321 +19,141 @@
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
 #include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
-#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QSettings>
-#include <QStandardPaths>
 #include <QTextCursor>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <functional>
+
 #ifdef Q_OS_MACOS
 #include <unistd.h>
 #endif
 
-void showVoiceService(QWidget& parent)
+namespace {
+struct ManagedServerState {
+    QProcess* proc = nullptr;
+    QString logBuffer;
+    std::function<void(const QString&)> onLogChunk;
+};
+
+void terminateProcessTree(QProcess* proc, bool waitBeforeForce = true)
 {
-    Q_UNUSED(parent);
-    static QPointer<QDialog> activeQwenServiceDialog;
-    if (activeQwenServiceDialog) {
-        activeQwenServiceDialog->show();
-        activeQwenServiceDialog->raise();
-        activeQwenServiceDialog->activateWindow();
+    if (!proc || proc->state() == QProcess::NotRunning) {
         return;
     }
-    QDialog dialog(nullptr);
-    dialog.setWindowModality(Qt::NonModal);
-    activeQwenServiceDialog = &dialog;
-    dialog.setWindowTitle(QStringLiteral("本地语音服务（TTS）"));
-    auto* layout = new QVBoxLayout(&dialog);
-    auto* status = new QLabel(&dialog);
-    status->setTextFormat(Qt::PlainText);
-    status->setWordWrap(true);
-    layout->addWidget(status);
-    auto* help = new QLabel(QStringLiteral("朗读功能连接本机语音服务。语音服务关闭时，桌宠仍可使用文字聊天。"), &dialog);
-    help->setWordWrap(true);
-    layout->addWidget(help);
-    auto* buttons = new QHBoxLayout;
-    auto* start = new QPushButton(QStringLiteral("启动"), &dialog);
-    auto* stop = new QPushButton(QStringLiteral("停止"), &dialog);
-    auto* refresh = new QPushButton(QStringLiteral("刷新"), &dialog);
-    auto* install = new QPushButton(QStringLiteral("安装说明"), &dialog);
-    auto* close = new QPushButton(QStringLiteral("关闭"), &dialog);
-    for (auto* button : {start, stop, refresh, install, close}) {
-        buttons->addWidget(button);
+#ifdef Q_OS_WIN
+    const qint64 pid = proc->processId();
+    if (pid > 0) {
+        // Kill the entire Windows child tree (setup wrapper + uv python trampoline + api_v2.py/server.py)
+        // so no orphaned server stays listening with a broken stdout pipe ([Errno 22]).
+        QProcess::execute(QStringLiteral("taskkill"),
+                          {QStringLiteral("/PID"), QString::number(pid), QStringLiteral("/T"), QStringLiteral("/F")});
+        proc->waitForFinished(1500);
+        if (proc->state() == QProcess::NotRunning) {
+            return;
+        }
     }
-    layout->addLayout(buttons);
-    dialog.resize(530, dialog.sizeHint().height());
+    proc->kill();
+    proc->waitForFinished(1000);
+    Q_UNUSED(waitBeforeForce);
+#else
+    proc->terminate();
+    if (!waitBeforeForce || !proc->waitForFinished(1500)) {
+        proc->kill();
+        proc->waitForFinished(1000);
+    }
+#endif
+}
 
-    QNetworkAccessManager network;
-    network.setProxy(QNetworkProxy::NoProxy);
-    bool probing = false;
-    bool ready = false;
-    bool starting = false;
-    int probes = 0;
-    QString detail;
+ManagedServerState& managedServerState(SpeechBackendId backend)
+{
+    static QHash<int, ManagedServerState*> states;
+    const int key = static_cast<int>(backend);
+    auto it = states.find(key);
+    if (it != states.end() && it.value() && it.value()->proc) {
+        return *it.value();
+    }
+    auto* state = new ManagedServerState;
+    auto* proc = new QProcess(qApp);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    state->proc = proc;
+    // Permanently drain stdout/stderr into a bounded ring buffer even after the manager dialog closes
+    // so the child TTS server NEVER blocks on a full OS pipe buffer!
+    QObject::connect(proc, &QProcess::readyReadStandardOutput, proc, [state, proc] {
+        const QString chunk = QString::fromUtf8(proc->readAllStandardOutput());
+        if (chunk.isEmpty()) {
+            return;
+        }
+        state->logBuffer = (state->logBuffer + chunk).right(32768);
+        if (state->onLogChunk) {
+            state->onLogChunk(chunk);
+        }
+    });
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, proc, [proc] {
+        terminateProcessTree(proc, true);
+    });
+    states.insert(key, state);
+    return *state;
+}
+
+QProcess* managedServerProcess(SpeechBackendId backend)
+{
+    return managedServerState(backend).proc;
+}
 
 #ifdef Q_OS_MACOS
+QString detectMacQwenLaunchAgentLabel()
+{
     const QDir agents(QDir::home().filePath(QStringLiteral("Library/LaunchAgents")));
-    const auto domain = QStringLiteral("gui/%1").arg(getuid());
-    QString label;
     for (const auto& candidate : {QStringLiteral("com.aurapet.qwen-tts"), QStringLiteral("com.gifpet.qwen-tts")}) {
         if (QFileInfo::exists(agents.filePath(candidate + QStringLiteral(".plist")))) {
-            label = candidate;
-            break;
-        }
-    }
-    const auto service = domain + u'/' + label;
-    QProcess launch;
-    launch.setProgram(QStringLiteral("/bin/launchctl"));
-    const auto run = [&](const QStringList& arguments) {
-        launch.setArguments(arguments);
-        launch.start();
-    };
-    bool bootstrapping = false;
-    const auto canManage = [&] { return !label.isEmpty(); };
-    const auto isBusy = [&] { return launch.state() != QProcess::NotRunning || starting; };
-    const auto canStop = [&] { return !label.isEmpty() && launch.state() == QProcess::NotRunning; };
-#elif defined(Q_OS_WIN)
-    const QDir voiceRoot(QDir(SettingsStore::dataPath()).filePath(QStringLiteral("voice")));
-    const QString winStartScript = voiceRoot.filePath(QStringLiteral("start-voice.cmd"));
-    const QString winStopScript = voiceRoot.filePath(QStringLiteral("stop-voice.cmd"));
-    const bool hasManagedScripts = QFileInfo::exists(winStartScript);
-    QProcess launch;
-    const auto canManage = [&] { return hasManagedScripts; };
-    const auto isBusy = [&] { return launch.state() != QProcess::NotRunning || starting; };
-    const auto canStop = [&] { return hasManagedScripts && QFileInfo::exists(winStopScript) && launch.state() == QProcess::NotRunning; };
-#else
-    const auto canManage = [] { return false; };
-    const auto isBusy = [&] { return starting; };
-    const auto canStop = [] { return false; };
-#endif
-
-    const auto updateButtons = [&] {
-        start->setEnabled(canManage() && !ready && !isBusy() && !probing);
-        stop->setEnabled(canStop());
-        refresh->setEnabled(!probing);
-    };
-    QTimer poll;
-    poll.setSingleShot(true);
-    const auto probe = [&] {
-        if (probing) {
-            return;
-        }
-        probing = true;
-        status->setText(starting ? QStringLiteral("正在等待本地语音模型加载…") : QStringLiteral("正在检查本地语音服务…"));
-        updateButtons();
-        QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:17860/health")));
-        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-        request.setTransferTimeout(1200);
-        auto* reply = network.get(request);
-        reply->setReadBufferSize(4096);
-        QObject::connect(reply, &QNetworkReply::finished, &dialog, [&, reply] {
-            probing = false;
-            const auto body = QJsonDocument::fromJson(reply->read(4096)).object();
-            ready = reply->error() == QNetworkReply::NoError && body.value(QStringLiteral("ready")).toBool()
-                && body.value(QStringLiteral("sample_rate")).toInt() == 24000;
-            reply->deleteLater();
-            if (starting && !ready && ++probes < 30) {
-                poll.start(1000);
-            } else {
-                const bool timedOut = starting && !ready;
-                starting = false;
-                if (ready) {
-                    status->setText(canManage() ? QStringLiteral("本机服务已就绪。")
-                                                : QStringLiteral("本机服务已就绪，由外部程序管理。"));
-                } else if (!detail.isEmpty() || timedOut) {
-                    status->setText(timedOut ? QStringLiteral("本地语音服务在等待时间内未就绪，请查看服务日志。") : detail);
-                } else {
-                    status->setText(canManage() ? QStringLiteral("本地语音服务当前未就绪。")
-                                                : QStringLiteral("尚未发现已运行的本地语音服务，可按需部署本地 TTS 模型并启动服务。"));
-                }
-            }
-            updateButtons();
-        });
-    };
-    QObject::connect(&poll, &QTimer::timeout, &dialog, probe);
-
-#ifdef Q_OS_MACOS
-    QObject::connect(&launch, &QProcess::stateChanged, &dialog, updateButtons);
-    QObject::connect(&launch, &QProcess::errorOccurred, &dialog, [&](QProcess::ProcessError failure) {
-        if (failure == QProcess::FailedToStart) {
-            starting = false;
-            detail = launch.errorString();
-            probe();
-        }
-    });
-    QObject::connect(&launch, &QProcess::finished, &dialog, [&](int code, QProcess::ExitStatus state) {
-        const auto stderrText = QString::fromUtf8(launch.readAllStandardError()).trimmed().left(400);
-        if (starting && (code != 0 || state != QProcess::NormalExit) && !bootstrapping) {
-            bootstrapping = true;
-            run({QStringLiteral("bootstrap"), domain, agents.filePath(label + QStringLiteral(".plist"))});
-            return;
-        }
-        if (code != 0 || state != QProcess::NormalExit) {
-            starting = false;
-            detail = stderrText.isEmpty() ? QStringLiteral("系统未能执行语音服务命令。") : stderrText;
-        }
-        probe();
-    });
-    QObject::connect(start, &QPushButton::clicked, &dialog, [&] {
-        SpeechPlayback::clearEndpointCooldown();
-        starting = true;
-        bootstrapping = false;
-        probes = 0;
-        detail.clear();
-        run({QStringLiteral("kickstart"), service});
-    });
-    QObject::connect(stop, &QPushButton::clicked, &dialog, [&] {
-        starting = false;
-        poll.stop();
-        detail.clear();
-        run({QStringLiteral("bootout"), service});
-    });
-#elif defined(Q_OS_WIN)
-    QObject::connect(&launch, &QProcess::stateChanged, &dialog, updateButtons);
-    QObject::connect(&launch, &QProcess::finished, &dialog, [&](int, QProcess::ExitStatus) { probe(); });
-    QObject::connect(start, &QPushButton::clicked, &dialog, [&] {
-        starting = true;
-        probes = 0;
-        detail.clear();
-        if (!QProcess::startDetached(QStringLiteral("cmd.exe"), {QStringLiteral("/C"), winStartScript}, voiceRoot.absolutePath())) {
-            starting = false;
-            detail = QStringLiteral("无法启动本地语音服务脚本。");
-        }
-        probe();
-    });
-    QObject::connect(stop, &QPushButton::clicked, &dialog, [&] {
-        starting = false;
-        poll.stop();
-        detail.clear();
-        launch.start(QStringLiteral("cmd.exe"), {QStringLiteral("/C"), winStopScript});
-    });
-#endif
-
-    QObject::connect(refresh, &QPushButton::clicked, &dialog, probe);
-    QObject::connect(install, &QPushButton::clicked, &dialog, [] {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/StewardAndrecher/AuraPet/releases")));
-    });
-    QObject::connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
-    probe();
-    QEventLoop loop;
-    QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
-    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
-    loop.exec();
-}
-
-namespace {
-QString locateSetupScript()
-{
-    const QDir appDir(QCoreApplication::applicationDirPath());
-    const QDir dataDir(SettingsStore::dataPath());
-    const QStringList candidates = {
-        appDir.filePath(QStringLiteral("../Resources/voice/setup_gptsovits.py")),
-        appDir.filePath(QStringLiteral("voice/setup_gptsovits.py")),
-        appDir.filePath(QStringLiteral("../voice/setup_gptsovits.py")),
-        dataDir.filePath(QStringLiteral("voice/setup_gptsovits.py")),
-        QDir::current().filePath(QStringLiteral("voice/setup_gptsovits.py")),
-    };
-    for (const auto& p : candidates) {
-        const QFileInfo info(p);
-        if (info.isFile()) {
-            return info.canonicalFilePath();
+            return candidate;
         }
     }
     return {};
 }
-
-QString findSetupPython()
-{
-    const QDir root(SettingsStore::dataPath());
-    const QStringList candidates = {
-        qEnvironmentVariable("AURAPET_TRAIN_PYTHON"),
-#ifdef Q_OS_WIN
-        root.filePath(QStringLiteral("voice/runtime/python/python.exe")),
-        QStandardPaths::findExecutable(QStringLiteral("python")),
-        QStandardPaths::findExecutable(QStringLiteral("python3")),
-#else
-        root.filePath(QStringLiteral("voice/runtime/python/bin/python3.12")),
-        QStringLiteral("/opt/homebrew/bin/python3.12"),
-        QStringLiteral("/opt/homebrew/bin/python3.11"),
-        QStandardPaths::findExecutable(QStringLiteral("python3.12")),
-        QStandardPaths::findExecutable(QStringLiteral("python3.11")),
-        QStringLiteral("/opt/homebrew/bin/python3"),
-        QStandardPaths::findExecutable(QStringLiteral("python3")),
 #endif
-    };
-    for (const auto& path : candidates) {
-        const QFileInfo info(path);
-        if (info.isFile() && info.isExecutable()) {
-            return info.absoluteFilePath();
-        }
-    }
-    return {};
-}
 
-QProcess* managedGsvServerProcess()
+QUrl buildHealthProbeUrl(const SpeechBackendDescriptor& desc, const QSettings& settings)
 {
-    static QProcess* proc = [] {
-        auto* p = new QProcess(qApp);
-        p->setProcessChannelMode(QProcess::MergedChannels);
-        QObject::connect(qApp, &QCoreApplication::aboutToQuit, p, [p] {
-            if (p->state() != QProcess::NotRunning) {
-                p->terminate();
-                if (!p->waitForFinished(1500)) {
-                    p->kill();
-                }
-            }
-        });
-        return p;
-    }();
-    return proc;
+    const QUrl base = normalizeSpeechBackendUrl(desc.id, loadSpeechBackendEndpoint(settings, desc.id));
+    QUrl probe = base.isValid() && !base.host().isEmpty() ? base : QUrl(QStringLiteral("http://127.0.0.1:%1").arg(desc.defaultPort));
+    probe.setPath(desc.healthPath.isEmpty() ? QStringLiteral("/") : desc.healthPath);
+    probe.setQuery({});
+    probe.setFragment({});
+    return probe;
 }
-}
+} // namespace
 
-QString managedGptSovitsInstallDir()
-{
-    return QDir(SettingsStore::dataPath()).filePath(QStringLiteral("voice-gptsovits"));
-}
-
-bool isManagedGptSovitsInstalled(QString* resolvedRepoDir)
-{
-    const QDir installDir(managedGptSovitsInstallDir());
-    const QDir repoDir(installDir.filePath(QStringLiteral("GPT-SoVITS")));
-    if (resolvedRepoDir) {
-        *resolvedRepoDir = repoDir.absolutePath();
-    }
-    const QFileInfo meta(installDir.filePath(QStringLiteral("installed.json")));
-    const QFileInfo api(repoDir.filePath(QStringLiteral("api_v2.py")));
-#ifdef Q_OS_WIN
-    const QFileInfo py(repoDir.filePath(QStringLiteral(".venv/Scripts/python.exe")));
-#else
-    const QFileInfo py(repoDir.filePath(QStringLiteral(".venv/bin/python")));
-#endif
-    return meta.isFile() && api.isFile() && py.isFile();
-}
-
-void showGptSovitsManager(QWidget& parent, QSettings& settings)
+void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& settings)
 {
     Q_UNUSED(parent);
-    static QPointer<QDialog> activeGsvDialog;
-    if (activeGsvDialog) {
-        activeGsvDialog->show();
-        activeGsvDialog->raise();
-        activeGsvDialog->activateWindow();
+    const auto* desc = findSpeechBackend(backend);
+    if (!desc || !desc->isLocalManaged) {
         return;
     }
+
+    static QHash<int, QPointer<QDialog>> activeDialogs;
+    const int backendKey = static_cast<int>(backend);
+    if (auto existing = activeDialogs.value(backendKey)) {
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+
     QDialog dialog(nullptr);
     dialog.setWindowModality(Qt::NonModal);
-    activeGsvDialog = &dialog;
-    dialog.setWindowTitle(QStringLiteral("GPT-SoVITS v2Pro / v2ProPlus 一键安装与服务管理"));
-    dialog.resize(620, 440);
+    activeDialogs.insert(backendKey, &dialog);
+    dialog.setWindowTitle(QStringLiteral("%1 · 本地模型安装与服务管理").arg(desc->displayName));
+    dialog.resize(640, 460);
     auto* layout = new QVBoxLayout(&dialog);
 
     auto* statusLabel = new QLabel(&dialog);
@@ -343,16 +163,25 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
     auto* variantRow = new QHBoxLayout;
     variantRow->addWidget(new QLabel(QStringLiteral("安装模型版本"), &dialog));
     auto* variantBox = new QComboBox(&dialog);
-    variantBox->addItem(QStringLiteral("v2ProPlus（推荐 · 约 2.2 GB，音色还原度最佳）"), QStringLiteral("v2ProPlus"));
-    variantBox->addItem(QStringLiteral("v2Pro（轻量版 · 约 2.1 GB，显存占用略低）"), QStringLiteral("v2Pro"));
-    const auto trainCfg = loadGptSovitsTrainingConfig(settings);
-    variantBox->setCurrentIndex(trainCfg.variant == QStringLiteral("v2Pro") ? 1 : 0);
+    for (const auto& v : desc->variants) {
+        variantBox->addItem(v.label, v.id);
+    }
+    if (backend == SpeechBackendId::GptSovits) {
+        const auto trainCfg = loadGptSovitsTrainingConfig(settings);
+        const int idx = variantBox->findData(trainCfg.variant);
+        variantBox->setCurrentIndex(idx >= 0 ? idx : 0);
+    } else {
+        variantBox->setCurrentIndex(0);
+    }
     variantRow->addWidget(variantBox, 1);
     layout->addLayout(variantRow);
 
-    auto* hintLabel = new QLabel(QStringLiteral(
-        "点击「一键下载安装」会自动拉取 GPT-SoVITS 源码、创建隔离 Python 环境并下载官方预训练权重"
-        "（国内自动切换 hf-mirror.com 镜像源，支持断点续传）。安装完成后可直接启动本地 9880 服务。"), &dialog);
+    auto* hintLabel = new QLabel(
+        QStringLiteral("点击「一键下载安装」会自动创建隔离 Python 环境并下载模型权重（%1，国内自动切换 hf-mirror.com 镜像源，支持断点续传）。"
+                       "安装完成后可直接启停本机 %2 端口服务；如果中途新装了 Python 3，无需重启 AuraPet 即可直接重试。")
+            .arg(desc->estimatedDownloadSize)
+            .arg(desc->defaultPort),
+        &dialog);
     hintLabel->setWordWrap(true);
     hintLabel->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-size: 12px;"));
     layout->addWidget(hintLabel);
@@ -365,17 +194,34 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
     auto* installBtn = new QPushButton(QStringLiteral("一键下载安装"), &dialog);
     auto* startBtn = new QPushButton(QStringLiteral("启动本地服务"), &dialog);
     auto* stopBtn = new QPushButton(QStringLiteral("停止服务"), &dialog);
+    auto* probeBtn = new QPushButton(QStringLiteral("检测服务"), &dialog);
     auto* openDirBtn = new QPushButton(QStringLiteral("打开安装目录"), &dialog);
     auto* closeBtn = new QPushButton(QStringLiteral("关闭"), &dialog);
-    for (auto* b : {installBtn, startBtn, stopBtn, openDirBtn, closeBtn}) {
+    for (auto* b : {installBtn, startBtn, stopBtn, probeBtn, openDirBtn, closeBtn}) {
         btnRow->addWidget(b);
     }
     layout->addLayout(btnRow);
 
     QProcess installer(&dialog);
     installer.setProcessChannelMode(QProcess::MergedChannels);
-    auto* serverProc = managedGsvServerProcess();
-    const QString installDir = managedGptSovitsInstallDir();
+    auto* serverProc = managedServerProcess(backend);
+    const QString installDir = managedLocalTtsInstallDir(backend);
+
+    QNetworkAccessManager network(&dialog);
+    network.setProxy(QNetworkProxy::NoProxy);
+    bool probing = false;
+    bool serviceReachable = false;
+    bool waitingStart = false;
+    int startProbes = 0;
+
+#ifdef Q_OS_MACOS
+    const QString macAgentLabel = (backend == SpeechBackendId::QwenLocal) ? detectMacQwenLaunchAgentLabel() : QString{};
+    const QString macAgentDomain = QStringLiteral("gui/%1").arg(getuid());
+    const QString macAgentService = macAgentLabel.isEmpty() ? QString{} : (macAgentDomain + u'/' + macAgentLabel);
+    QProcess launchctl(&dialog);
+    launchctl.setProgram(QStringLiteral("/bin/launchctl"));
+    bool bootstrappingAgent = false;
+#endif
 
     const auto appendLog = [&](const QString& text) {
         if (text.isEmpty()) return;
@@ -385,28 +231,97 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
     };
 
     const auto refreshState = [&] {
-        QString repoDir;
-        const bool installed = isManagedGptSovitsInstalled(&repoDir);
+        const LocalTtsInstallInfo info = detectLocalTtsInstallation(backend);
         const bool installing = installer.state() != QProcess::NotRunning;
-        const bool running = serverProc->state() != QProcess::NotRunning;
+        const bool procRunning = serverProc->state() != QProcess::NotRunning;
+        const bool running = procRunning || serviceReachable;
 
         if (installing) {
-            statusLabel->setText(QStringLiteral("状态：正在下载并安装 GPT-SoVITS，请保持网络连接…"));
-        } else if (running) {
-            statusLabel->setText(QStringLiteral("状态：GPT-SoVITS 本地服务运行中（http://localhost:9880）"));
-        } else if (installed) {
-            statusLabel->setText(QStringLiteral("状态：已安装到 %1（点击「启动本地服务」即可发音）").arg(QDir::toNativeSeparators(repoDir)));
+            statusLabel->setText(QStringLiteral("状态：正在下载并安装 %1，请保持网络连接…").arg(desc->displayName));
+        } else if (serviceReachable) {
+            statusLabel->setText(QStringLiteral("状态：本地服务已就绪（http://127.0.0.1:%1）").arg(desc->defaultPort));
+        } else if (procRunning || waitingStart) {
+            statusLabel->setText(QStringLiteral("状态：本地服务正在启动并加载模型（端口 %1）…").arg(desc->defaultPort));
+        } else if (info.installed) {
+            statusLabel->setText(QStringLiteral("状态：%1（安装目录：%2）")
+                                     .arg(info.statusText, QDir::toNativeSeparators(info.resolvedRoot)));
         } else {
-            statusLabel->setText(QStringLiteral("状态：本机尚未安装 GPT-SoVITS，点击下方「一键下载安装」即可自动部署。"));
+            statusLabel->setText(QStringLiteral("状态：%1，点击下方「一键下载安装」即可自动部署。").arg(info.statusText));
         }
 
-        installBtn->setText(installing ? QStringLiteral("取消安装") : (installed ? QStringLiteral("重新检查 / 补全权重") : QStringLiteral("一键下载安装")));
-        installBtn->setEnabled(!running);
+        installBtn->setText(installing ? QStringLiteral("取消安装")
+                                       : (info.installed ? QStringLiteral("重新检查 / 补全权重") : QStringLiteral("一键下载安装")));
+        installBtn->setEnabled(!procRunning && !waitingStart);
         variantBox->setEnabled(!installing && !running);
-        startBtn->setEnabled(installed && !installing && !running);
-        stopBtn->setEnabled(running);
+        startBtn->setEnabled(info.installed && !installing && !running && !waitingStart);
+        bool canStop = procRunning || (backend == SpeechBackendId::GptSovits && serviceReachable);
+#ifdef Q_OS_MACOS
+        if (!macAgentLabel.isEmpty()) {
+            canStop = canStop || serviceReachable;
+        }
+#endif
+        stopBtn->setEnabled(canStop);
+        probeBtn->setEnabled(!probing);
         openDirBtn->setEnabled(QFileInfo::exists(installDir));
     };
+
+    QTimer pollTimer(&dialog);
+    pollTimer.setSingleShot(true);
+    const auto probeHealth = [&] {
+        if (probing) {
+            return;
+        }
+        probing = true;
+        refreshState();
+        QNetworkRequest req(buildHealthProbeUrl(*desc, settings));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        req.setTransferTimeout(1500);
+        auto* reply = network.get(req);
+        reply->setReadBufferSize(4096);
+        QObject::connect(reply, &QNetworkReply::finished, &dialog, [&, reply] {
+            probing = false;
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray payload = reply->read(4096);
+            const auto netErr = reply->error();
+            reply->deleteLater();
+
+            if (backend == SpeechBackendId::QwenLocal) {
+                const auto body = QJsonDocument::fromJson(payload).object();
+                serviceReachable = (netErr == QNetworkReply::NoError)
+                    && body.value(QStringLiteral("ready")).toBool()
+                    && body.value(QStringLiteral("sample_rate")).toInt() == 24000;
+            } else {
+                // GPT-SoVITS api_v2.py responds with HTTP status (e.g. 200/404/405/422) once listening.
+                serviceReachable = (httpStatus > 0);
+            }
+
+            if (waitingStart && !serviceReachable && ++startProbes < 35) {
+                pollTimer.start(1000);
+            } else {
+                waitingStart = false;
+            }
+            refreshState();
+        });
+    };
+    QObject::connect(&pollTimer, &QTimer::timeout, &dialog, probeHealth);
+
+#ifdef Q_OS_MACOS
+    if (!macAgentLabel.isEmpty()) {
+        QObject::connect(&launchctl, &QProcess::finished, &dialog, [&](int code, QProcess::ExitStatus state) {
+            const QString errText = QString::fromUtf8(launchctl.readAllStandardError()).trimmed();
+            if (!errText.isEmpty()) {
+                appendLog(errText + u'\n');
+            }
+            if (waitingStart && (code != 0 || state != QProcess::NormalExit) && !bootstrappingAgent) {
+                bootstrappingAgent = true;
+                const QString plist = QDir::home().filePath(QStringLiteral("Library/LaunchAgents/") + macAgentLabel + QStringLiteral(".plist"));
+                launchctl.start(QStringLiteral("/bin/launchctl"), {QStringLiteral("bootstrap"), macAgentDomain, plist});
+                return;
+            }
+            probeHealth();
+        });
+    }
+#endif
 
     QObject::connect(&installer, &QProcess::readyReadStandardOutput, &dialog, [&] {
         appendLog(QString::fromUtf8(installer.readAllStandardOutput()));
@@ -414,45 +329,72 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
     QObject::connect(&installer, &QProcess::finished, &dialog, [&](int code, QProcess::ExitStatus status) {
         appendLog(QString::fromUtf8(installer.readAllStandardOutput()));
         if (code == 0 && status == QProcess::NormalExit) {
-            QString repoDir;
-            if (isManagedGptSovitsInstalled(&repoDir)) {
-                auto cfg = loadGptSovitsTrainingConfig(settings);
-                cfg.rootDir = repoDir;
-                cfg.variant = variantBox->currentData().toString();
-                saveGptSovitsTrainingConfig(settings, cfg);
-                saveGptSovitsEndpoint(settings, QStringLiteral("http://localhost:9880"));
+            const LocalTtsInstallInfo info = detectLocalTtsInstallation(backend);
+            if (info.installed) {
+                if (backend == SpeechBackendId::GptSovits) {
+                    auto cfg = loadGptSovitsTrainingConfig(settings);
+                    cfg.rootDir = info.resolvedRoot;
+                    cfg.variant = variantBox->currentData().toString();
+                    saveGptSovitsTrainingConfig(settings, cfg);
+                }
+                saveSpeechBackendEndpoint(settings, backend, desc->defaultEndpoint);
                 settings.sync();
             }
-            appendLog(QStringLiteral("\n安装完成，已自动绑定本机 GPT-SoVITS 目录与服务地址。\n"));
+            appendLog(QStringLiteral("\n安装完成，已自动绑定本机模型目录与服务地址。\n"));
         } else {
             appendLog(QStringLiteral("\n安装未完成，请检查上方日志或网络连接后重试（支持断点续传）。\n"));
         }
         refreshState();
     });
 
-    auto serverLogConn = QObject::connect(serverProc, &QProcess::readyReadStandardOutput, &dialog, [&] {
-        appendLog(QString::fromUtf8(serverProc->readAllStandardOutput()));
+    auto& serverState = managedServerState(backend);
+    if (!serverState.logBuffer.isEmpty()) {
+        appendLog(serverState.logBuffer);
+    }
+    serverState.onLogChunk = [&](const QString& chunk) { appendLog(chunk); };
+    auto serverStateConn = QObject::connect(serverProc, &QProcess::stateChanged, &dialog, [&] {
+        if (serverProc->state() == QProcess::NotRunning) {
+            waitingStart = false;
+            serviceReachable = false;
+        }
+        refreshState();
     });
-    auto serverStateConn = QObject::connect(serverProc, &QProcess::stateChanged, &dialog, refreshState);
+
+    const auto resolveRuntimeOrWarn = [&](const QString& actionTitle, QString& outPython, QString& outScript) -> bool {
+        const PythonDiscoveryResult pyRes = findSystemPython3();
+        if (pyRes.executable.isEmpty()) {
+            QMessageBox::warning(&dialog, actionTitle,
+                QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。\n\n"
+                               "请安装 Python 3.11 / 3.12 / 3.13（Windows 安装时建议勾选 Add Python to PATH），"
+                               "安装完成后无需重启 AuraPet，直接再次点击即可自动识别。"));
+            return false;
+        }
+        const QString script = locateBundledVoiceScript(desc->setupScriptName);
+        if (script.isEmpty()) {
+            QMessageBox::warning(&dialog, actionTitle,
+                QStringLiteral("未找到安装脚本 voice/%1。\n"
+                               "请确认 AuraPet 安装包完整，或重新解压/安装最新版本。").arg(desc->setupScriptName));
+            return false;
+        }
+        outPython = pyRes.executable;
+        outScript = script;
+        appendLog(QStringLiteral("已检测到 Python %1（%2）\n")
+                      .arg(pyRes.versionText, QDir::toNativeSeparators(pyRes.executable)));
+        return true;
+    };
 
     QObject::connect(installBtn, &QPushButton::clicked, &dialog, [&] {
         if (installer.state() != QProcess::NotRunning) {
             installer.terminate();
             return;
         }
-        const QString py = findSetupPython();
-        const QString script = locateSetupScript();
-        if (py.isEmpty() || script.isEmpty()) {
-            QMessageBox::warning(&dialog, QStringLiteral("缺少运行环境"),
-                QStringLiteral("未找到 Python 3 运行时或 voice/setup_gptsovits.py。请先安装 Python 3.11/3.12。"));
+        logView->clear();
+        QString py;
+        QString script;
+        if (!resolveRuntimeOrWarn(QStringLiteral("缺少 Python 运行环境"), py, script)) {
             return;
         }
-        logView->clear();
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-#ifdef Q_OS_MACOS
-        env.insert(QStringLiteral("PATH"), QStringLiteral("/opt/homebrew/bin:/usr/local/bin:") + env.value(QStringLiteral("PATH")));
-#endif
-        installer.setProcessEnvironment(env);
+        installer.setProcessEnvironment(buildRefreshedPythonEnvironment(py));
         installer.start(py, {
             QStringLiteral("-u"), script, QStringLiteral("install"),
             QStringLiteral("--install-dir"), installDir,
@@ -462,40 +404,75 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
     });
 
     QObject::connect(startBtn, &QPushButton::clicked, &dialog, [&] {
-        const QString py = findSetupPython();
-        const QString script = locateSetupScript();
-        if (py.isEmpty() || script.isEmpty()) {
-            QMessageBox::warning(&dialog, QStringLiteral("无法启动服务"),
-                QStringLiteral("未找到 Python 3 运行时或 voice/setup_gptsovits.py。"));
+        SpeechPlayback::clearEndpointCooldown();
+        waitingStart = true;
+        startProbes = 0;
+
+#ifdef Q_OS_MACOS
+        const LocalTtsInstallInfo info = detectLocalTtsInstallation(backend);
+        if (!macAgentLabel.isEmpty() && info.externallyManaged) {
+            bootstrappingAgent = false;
+            appendLog(QStringLiteral("正在通过 macOS LaunchAgent 启动 %1…\n").arg(macAgentLabel));
+            launchctl.start(QStringLiteral("/bin/launchctl"), {QStringLiteral("kickstart"), macAgentService});
+            refreshState();
             return;
         }
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-#ifdef Q_OS_MACOS
-        env.insert(QStringLiteral("PATH"), QStringLiteral("/opt/homebrew/bin:/usr/local/bin:") + env.value(QStringLiteral("PATH")));
 #endif
-        SpeechPlayback::clearEndpointCooldown();
-        serverProc->setProcessEnvironment(env);
-        serverProc->start(py, {
+
+        QString py;
+        QString script;
+        if (!resolveRuntimeOrWarn(QStringLiteral("无法启动服务"), py, script)) {
+            waitingStart = false;
+            return;
+        }
+        serverProc->setProcessEnvironment(buildRefreshedPythonEnvironment(py));
+        QStringList args = {
             QStringLiteral("-u"), script, QStringLiteral("serve"),
             QStringLiteral("--install-dir"), installDir,
-            QStringLiteral("--port"), QStringLiteral("9880"),
+            QStringLiteral("--port"), QString::number(desc->defaultPort),
             QStringLiteral("--variant"), variantBox->currentData().toString(),
-        });
+        };
+        if (backend == SpeechBackendId::QwenLocal) {
+            const QString dbPath = QDir(SettingsStore::dataPath()).filePath(QStringLiteral("roles.sqlite3"));
+            args << QStringLiteral("--role-database") << dbPath;
+        }
+        serverProc->start(py, args);
+        pollTimer.start(1500);
         refreshState();
     });
 
     QObject::connect(stopBtn, &QPushButton::clicked, &dialog, [&] {
+        waitingStart = false;
+        pollTimer.stop();
         if (serverProc->state() != QProcess::NotRunning) {
-            serverProc->terminate();
+            terminateProcessTree(serverProc, true);
+        } else if (backend == SpeechBackendId::GptSovits && serviceReachable) {
+            // Gracefully stop a previously launched GPT-SoVITS api_v2.py on this port.
+            QUrl ctrlUrl = normalizeSpeechBackendUrl(backend, loadSpeechBackendEndpoint(settings, backend));
+            ctrlUrl.setPath(ctrlUrl.path() + QStringLiteral("/control"));
+            ctrlUrl.setQuery(QStringLiteral("command=exit"));
+            QNetworkRequest req(ctrlUrl);
+            req.setTransferTimeout(1500);
+            auto* reply = network.get(req);
+            QObject::connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
         }
+#ifdef Q_OS_MACOS
+        if (!macAgentLabel.isEmpty()) {
+            launchctl.start(QStringLiteral("/bin/launchctl"), {QStringLiteral("bootout"), macAgentService});
+        }
+#endif
+        serviceReachable = false;
+        refreshState();
     });
 
+    QObject::connect(probeBtn, &QPushButton::clicked, &dialog, probeHealth);
     QObject::connect(openDirBtn, &QPushButton::clicked, &dialog, [&] {
         QDesktopServices::openUrl(QUrl::fromLocalFile(installDir));
     });
     QObject::connect(closeBtn, &QPushButton::clicked, &dialog, &QDialog::accept);
 
     refreshState();
+    probeHealth();
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
@@ -504,10 +481,38 @@ void showGptSovitsManager(QWidget& parent, QSettings& settings)
     dialog.activateWindow();
     loop.exec();
 
-    QObject::disconnect(serverLogConn);
+    serverState.onLogChunk = nullptr;
     QObject::disconnect(serverStateConn);
     if (installer.state() != QProcess::NotRunning) {
-        installer.terminate();
-        installer.waitForFinished(1500);
+        terminateProcessTree(&installer, true);
     }
+}
+
+void showVoiceService(QWidget& parent)
+{
+    SettingsStore stored;
+    SpeechBackendId current = loadSpeechBackend(stored.native());
+    if (current == SpeechBackendId::SystemVoice) {
+        current = SpeechBackendId::QwenLocal;
+    }
+    showLocalTtsManager(current, parent, stored.native());
+}
+
+QString managedGptSovitsInstallDir()
+{
+    return managedLocalTtsInstallDir(SpeechBackendId::GptSovits);
+}
+
+bool isManagedGptSovitsInstalled(QString* resolvedRepoDir)
+{
+    const LocalTtsInstallInfo info = detectLocalTtsInstallation(SpeechBackendId::GptSovits);
+    if (resolvedRepoDir) {
+        *resolvedRepoDir = info.resolvedRoot;
+    }
+    return info.installed;
+}
+
+void showGptSovitsManager(QWidget& parent, QSettings& settings)
+{
+    showLocalTtsManager(SpeechBackendId::GptSovits, parent, settings);
 }

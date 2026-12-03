@@ -1,6 +1,7 @@
 #include "role_library_dialog.h"
 #include "action_editor.h"
 #include "background_task.h"
+#include "pet_animation_player.h"
 #include "pet_asset.h"
 #include "role_actions.h"
 #include "role_library.h"
@@ -9,6 +10,16 @@
 
 #ifdef Q_OS_MACOS
 #include "import_preview.h"
+#endif
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include <QCheckBox>
@@ -22,6 +33,7 @@
 #include <QFontMetrics>
 #include <QFutureWatcher>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QInputDialog>
@@ -37,6 +49,7 @@
 #include <QPushButton>
 #include <QQueue>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShowEvent>
@@ -60,14 +73,71 @@ constexpr int gridMargin = 18;
 
 bool isDarkPalette(const QWidget& widget)
 {
+    const QWidget* top = widget.window();
+    const QColor c = top ? top->palette().color(QPalette::Window) : widget.palette().color(QPalette::Window);
+    if (c.isValid() && c.alpha() > 0) {
+        return c.lightness() < 128;
+    }
     return widget.palette().color(QPalette::Window).lightness() < 128;
+}
+
+// Resolve a guaranteed opaque surface color for painting gallery cards.
+// On Windows 11 (QWindows11Style), QScrollArea::viewport() can expose a transparent
+// QPalette::Window brush to blend with native surfaces; children inherit that palette
+// and calling fillRect(..., pal.color(QPalette::Window)) in SourceOver mode becomes a
+// no-op, causing translucent overlays, button text, and GIF frames to ghost/darken.
+QColor opaqueSurfaceColor(const QWidget& widget)
+{
+    const QColor local = widget.palette().color(QPalette::Window);
+    if (local.isValid() && local.alpha() == 255) {
+        return local;
+    }
+    if (const QWidget* top = widget.window()) {
+        const QColor topColor = top->palette().color(QPalette::Window);
+        if (topColor.isValid() && topColor.alpha() == 255) {
+            return topColor;
+        }
+    }
+    return isDarkPalette(widget) ? QColor(32, 32, 32) : QColor(243, 243, 243);
+}
+
+QPointer<QDialog> gActiveRoleLibraryDialog;
+
+void bringDialogReliablyToFront(QDialog& dialog)
+{
+    if (dialog.isMinimized()) {
+        dialog.showNormal();
+    } else if (!dialog.isVisible()) {
+        dialog.show();
+    }
+    dialog.raise();
+    dialog.activateWindow();
+#ifdef Q_OS_WIN
+    if (QGuiApplication::platformName() == QLatin1String("windows")
+        && dialog.testAttribute(Qt::WA_WState_Created)) {
+        const WId wid = dialog.internalWinId();
+        HWND hwnd = wid ? reinterpret_cast<HWND>(wid) : nullptr;
+        if (hwnd && IsWindow(hwnd)) {
+            if (IsIconic(hwnd)) {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            // Brief topmost pulse guarantees the dialog clears any frameless topmost pet or
+            // foreground lock left over from a closing context menu, without keeping it topmost.
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+#endif
 }
 
 QThreadPool* galleryDecodePool()
 {
     static QThreadPool* pool = [] {
         auto* instance = new QThreadPool;
-        instance->setMaxThreadCount(2);
+        // Keep gallery thumbnail hydration single-threaded at low priority so active desktop pet
+        // GIF playback and user interactions never compete for CPU cores.
+        instance->setMaxThreadCount(1);
         instance->setThreadPriority(QThread::LowPriority);
         instance->setExpiryTimeout(15000);
         return instance;
@@ -201,42 +271,46 @@ private:
     bool primary_ = false;
 };
 
-// Pure backgroundless character preview stage (pre-scaled & viewport-throttled)
+// Pure backgroundless character preview stage (off-main-thread decoded & viewport-throttled)
 class RolePreviewStage : public QWidget {
 public:
     explicit RolePreviewStage(QWidget* parent = nullptr)
-        : QWidget(parent)
+        : QWidget(parent), player_(this)
     {
         setFixedSize(174, 150);
         setAttribute(Qt::WA_TransparentForMouseEvents);
+        connect(&player_, &PetAnimationPlayer::frameReady, this, [this] {
+            if (inViewport_ && isVisible()) {
+                requestCleanRepaint();
+            }
+        });
     }
 
     void setLoading()
     {
-        movie_.reset();
+        player_.clear();
         firstFrame_ = {};
         scaledStatic_ = {};
         targetRect_ = {};
         animated_ = false;
         loading_ = true;
-        movieStarted_ = false;
+        playerStarted_ = false;
         requestCleanRepaint();
     }
 
-    void setAsset(std::optional<PetAsset> asset)
+    void setPreparedAsset(std::optional<PreparedPetAsset> prepared)
     {
-        movie_.reset();
+        player_.clear();
         firstFrame_ = {};
         scaledStatic_ = {};
         targetRect_ = {};
         animated_ = false;
         loading_ = false;
-        movieStarted_ = false;
+        playerStarted_ = false;
 
-        if (asset && !asset->firstFrame.isNull()) {
-            firstFrame_ = std::move(asset->firstFrame);
+        if (prepared && !prepared->firstFrame.isNull()) {
             const QRect stage = rect().adjusted(8, 22, -8, -4);
-            const QSize logical = firstFrame_.deviceIndependentSize().toSize().expandedTo(QSize(1, 1));
+            const QSize logical = prepared->firstFrame.size().expandedTo(QSize(1, 1));
             const QSize fit = logical.scaled(stage.size(), Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
             targetRect_ = QRect(stage.x() + (stage.width() - fit.width()) / 2,
                                 stage.y() + (stage.height() - fit.height()) / 2,
@@ -244,17 +318,21 @@ public:
             const qreal dpr = qMax(1.0, devicePixelRatioF());
             const QSize pixelFit = (QSizeF(fit) * dpr).toSize().expandedTo(QSize(1, 1));
 
-            if (asset->movie) {
-                movie_ = std::move(asset->movie);
-                movie_->setScaledSize(pixelFit);
-                animated_ = true;
-                connect(movie_.get(), &QMovie::frameChanged, this, [this] { requestCleanRepaint(); });
+            QImage scaledFirst = prepared->firstFrame.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            if (scaledFirst.format() != QImage::Format_ARGB32_Premultiplied) {
+                scaledFirst = scaledFirst.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            }
+            firstFrame_ = QPixmap::fromImage(scaledFirst, Qt::NoFormatConversion);
+            firstFrame_.setDevicePixelRatio(dpr);
+
+            player_.load(std::move(prepared->source), firstFrame_, pixelFit, dpr, true, true);
+            animated_ = player_.isAnimated();
+            if (animated_) {
                 if (isVisible() && inViewport_) {
                     startOrResume();
                 }
             } else {
-                scaledStatic_ = firstFrame_.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-                scaledStatic_.setDevicePixelRatio(dpr);
+                scaledStatic_ = firstFrame_;
             }
         }
         requestCleanRepaint();
@@ -266,13 +344,13 @@ public:
             return;
         }
         inViewport_ = visible;
-        if (!movie_) {
+        if (!animated_) {
             return;
         }
         if (inViewport_ && isVisible()) {
             startOrResume();
-        } else if (movie_->state() == QMovie::Running) {
-            movie_->setPaused(true);
+        } else if (player_.isRunning()) {
+            player_.setPaused(true);
         }
     }
 
@@ -286,7 +364,7 @@ public:
 
     bool isAnimated() const { return animated_; }
     bool isLoading() const { return loading_; }
-    int currentFrameNumber() const { return movie_ ? movie_->currentFrameNumber() : 0; }
+    int currentFrameNumber() const { return player_.currentFrameIndex(); }
 
 protected:
     void showEvent(QShowEvent* event) override
@@ -299,8 +377,8 @@ protected:
 
     void hideEvent(QHideEvent* event) override
     {
-        if (movie_ && movie_->state() == QMovie::Running) {
-            movie_->setPaused(true);
+        if (player_.isRunning()) {
+            player_.setPaused(true);
         }
         QWidget::hideEvent(event);
     }
@@ -318,10 +396,9 @@ protected:
             f.setPointSizeF(qMax(9.0, f.pointSizeF() - 1.5));
             painter.setFont(f);
             painter.drawText(rect().adjusted(0, 12, 0, 0), Qt::AlignCenter, QStringLiteral("加载中…"));
-        } else if (movie_) {
-            QPixmap current = movie_->currentPixmap();
+        } else if (animated_) {
+            const QPixmap current = player_.currentPixmap();
             if (!current.isNull()) {
-                current.setDevicePixelRatio(qMax(1.0, devicePixelRatioF()));
                 painter.drawPixmap(targetRect_, current);
             } else if (!firstFrame_.isNull()) {
                 painter.drawPixmap(targetRect_, firstFrame_);
@@ -380,14 +457,14 @@ private:
 
     void startOrResume()
     {
-        if (!movie_) {
+        if (!animated_) {
             return;
         }
-        if (!movieStarted_) {
-            movie_->start();
-            movieStarted_ = true;
-        } else if (movie_->state() == QMovie::Paused) {
-            movie_->setPaused(false);
+        if (!playerStarted_) {
+            player_.start();
+            playerStarted_ = true;
+        } else if (!player_.isRunning()) {
+            player_.setPaused(false);
         }
     }
 
@@ -402,11 +479,11 @@ private:
     QPixmap firstFrame_;
     QPixmap scaledStatic_;
     QRect targetRect_;
-    std::unique_ptr<QMovie> movie_;
+    PetAnimationPlayer player_;
     bool animated_ = false;
     bool loading_ = false;
     bool inViewport_ = true;
-    bool movieStarted_ = false;
+    bool playerStarted_ = false;
     bool active_ = false;
 };
 
@@ -424,6 +501,9 @@ public:
     {
         if (active_ != active) {
             active_ = active;
+            if (auto* p = parentWidget()) {
+                p->update(geometry());
+            }
             update();
         }
     }
@@ -522,7 +602,6 @@ public:
         setFixedSize(tileWidth, tileHeight);
         setCursor(Qt::PointingHandCursor);
         setAttribute(Qt::WA_Hover);
-        setAttribute(Qt::WA_OpaquePaintEvent);
 
         auto* root = new QVBoxLayout(this);
         root->setContentsMargins(14, 12, 14, 14);
@@ -580,9 +659,9 @@ public:
         setToolTip(name + QStringLiteral("\n点击卡片展示或收起桌宠 · 右下角「⋯」管理独立角色卡与动作"));
     }
 
-    void reloadAsset(std::optional<PetAsset> asset)
+    void reloadAsset(std::optional<PreparedPetAsset> prepared)
     {
-        stage_->setAsset(std::move(asset));
+        stage_->setPreparedAsset(std::move(prepared));
         setProperty("animatedGif", stage_->isAnimated());
         setProperty("assetLoaded", true);
     }
@@ -647,11 +726,15 @@ protected:
 
     void paintEvent(QPaintEvent* event) override
     {
+        Q_UNUSED(event);
         QPainter painter(this);
         const auto pal = palette();
-        // Always erase the dirty region to the exact window background first so
-        // transparent GIF frames and translucent overlays never ghost or accumulate.
-        painter.fillRect(event->rect(), pal.color(QPalette::Window));
+        // Always erase with a guaranteed opaque surface color in Source mode first so
+        // transparent GIF frames, translucent overlays, and Windows 11 scroll viewports
+        // never ghost or accumulate dark layers on repeated clicks.
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(rect(), opaqueSurfaceColor(*this));
+        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
         painter.setRenderHint(QPainter::Antialiasing);
         const bool dark = isDarkPalette(*this);
@@ -834,10 +917,78 @@ private:
     }
 };
 
+// Sleek non-intrusive floating pill toast inside the Role Library gallery
+class GalleryToastBanner : public QWidget {
+public:
+    explicit GalleryToastBanner(QWidget* parent)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_TranslucentBackground);
+        hideTimer_.setSingleShot(true);
+        hideTimer_.setInterval(2100);
+        connect(&hideTimer_, &QTimer::timeout, this, &QWidget::hide);
+        hide();
+    }
+
+    void showMessage(const QString& text, bool positive)
+    {
+        text_ = text;
+        positive_ = positive;
+        QFont f = font();
+        f.setPointSizeF(qMax(9.5, f.pointSizeF() - 0.5));
+        f.setBold(true);
+        const QFontMetrics fm(f);
+        const int maxW = qMax(180, parentWidget() ? parentWidget()->width() - 36 : 420);
+        const int w = qBound(140, fm.horizontalAdvance(text_) + 40, maxW);
+        resize(w, 32);
+        reposition();
+        show();
+        raise();
+        update();
+        hideTimer_.start();
+    }
+
+    void reposition()
+    {
+        if (const QWidget* p = parentWidget()) {
+            move(qMax(8, (p->width() - width()) / 2), qMax(8, p->height() - height() - 14));
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const bool dark = isDarkPalette(*this);
+        const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        painter.setPen(QPen(dark ? QColor(255, 255, 255, 42) : QColor(0, 0, 0, 28), 1.0));
+        painter.setBrush(dark ? QColor(36, 40, 48, 232) : QColor(28, 32, 40, 224));
+        painter.drawRoundedRect(box, 16, 16);
+
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(positive_ ? QColor(78, 206, 146) : QColor(175, 184, 198));
+        painter.drawEllipse(QPointF(16, height() / 2.0), 3.6, 3.6);
+
+        QFont f = font();
+        f.setPointSizeF(qMax(9.5, f.pointSizeF() - 0.5));
+        f.setBold(true);
+        painter.setFont(f);
+        painter.setPen(QColor(246, 248, 252));
+        painter.drawText(rect().adjusted(26, 0, -12, 0), Qt::AlignVCenter | Qt::AlignLeft, text_);
+    }
+
+private:
+    QString text_;
+    bool positive_ = true;
+    QTimer hideTimer_;
+};
+
 class ViewportResizeWatcher : public QObject {
 public:
-    ViewportResizeWatcher(QWidget* viewport, RoleGridCanvas* canvas)
-        : QObject(viewport), viewport_(viewport), canvas_(canvas)
+    ViewportResizeWatcher(QWidget* viewport, RoleGridCanvas* canvas, GalleryToastBanner* toast = nullptr)
+        : QObject(viewport), viewport_(viewport), canvas_(canvas), toast_(toast)
     {
         viewport_->installEventFilter(this);
     }
@@ -847,6 +998,9 @@ protected:
     {
         if (watched == viewport_ && event->type() == QEvent::Resize) {
             canvas_->relayoutForWidth(viewport_->width());
+            if (toast_) {
+                toast_->reposition();
+            }
         }
         return QObject::eventFilter(watched, event);
     }
@@ -854,6 +1008,7 @@ protected:
 private:
     QWidget* viewport_ = nullptr;
     RoleGridCanvas* canvas_ = nullptr;
+    GalleryToastBanner* toast_ = nullptr;
 };
 
 QString rawRoleName(const RoleEntry& entry)
@@ -869,6 +1024,7 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
 {
     Q_UNUSED(parent);
     RoleDropDialog dialog(nullptr);
+    gActiveRoleLibraryDialog = &dialog;
     dialog.setWindowModality(Qt::NonModal);
     dialog.setWindowTitle(QStringLiteral("角色库"));
     dialog.setAcceptDrops(true);
@@ -939,14 +1095,25 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->viewport()->setBackgroundRole(QPalette::Window);
     scroll->viewport()->setAutoFillBackground(true);
+    {
+        QPalette surfacePal = scroll->viewport()->palette();
+        surfacePal.setColor(QPalette::Window, opaqueSurfaceColor(dialog));
+        scroll->viewport()->setPalette(surfacePal);
+    }
     scroll->verticalScrollBar()->setStyleSheet(QStringLiteral(
         "QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px 4px 0px; }"
         "QScrollBar::handle:vertical { background: rgba(128, 128, 128, 85); min-height: 28px; border-radius: 4px; }"
         "QScrollBar::handle:vertical:hover { background: rgba(128, 128, 128, 135); }"
         "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"));
     auto* canvas = new RoleGridCanvas(scroll);
+    {
+        QPalette canvasPal = canvas->palette();
+        canvasPal.setColor(QPalette::Window, opaqueSurfaceColor(dialog));
+        canvas->setPalette(canvasPal);
+    }
     scroll->setWidget(canvas);
-    new ViewportResizeWatcher(scroll->viewport(), canvas);
+    auto* toast = new GalleryToastBanner(scroll->viewport());
+    new ViewportResizeWatcher(scroll->viewport(), canvas, toast);
     root->addWidget(scroll, 1);
 
     root->addWidget(new HairlineDivider(&dialog));
@@ -1041,30 +1208,35 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     std::function<void()> pumpHydration;
 
     pumpHydration = [&] {
-        while (activeDecoders < 2 && !hydrationQueue.isEmpty()) {
+        while (activeDecoders < 1 && !hydrationQueue.isEmpty()) {
             QPointer<RoleTileWidget> tile = hydrationQueue.dequeue();
             if (!tile) {
                 continue;
             }
             const int expectedGen = loadGeneration;
             const QString id = tile->roleId();
-            QString byteErr;
-            QByteArray sourceBytes;
-            QString builtInFile;
+            const QString dbPath = library.databasePath();
+            const bool isBuiltIn = (id == RoleLibrary::builtInId());
+            const QString fallbackBuiltIn = context.builtInAsset;
+            const bool canReadOffThread = !dbPath.isEmpty() && dbPath != QLatin1String(":memory:");
 
-            if (auto assigned = library.actionFor(id, ActionSlot::Idle, byteErr)) {
-                sourceBytes = std::move(assigned->bytes);
-            } else if (byteErr.isEmpty()) {
-                if (id == RoleLibrary::builtInId()) {
-                    builtInFile = context.builtInAsset;
-                } else {
-                    sourceBytes = library.assetFor(id, byteErr);
+            QByteArray memoryBytes;
+            QString memoryBuiltInFile;
+            if (!canReadOffThread) {
+                QString byteErr;
+                if (auto assigned = library.actionFor(id, ActionSlot::Idle, byteErr)) {
+                    memoryBytes = std::move(assigned->bytes);
+                } else if (byteErr.isEmpty()) {
+                    if (isBuiltIn) {
+                        memoryBuiltInFile = fallbackBuiltIn;
+                    } else {
+                        memoryBytes = library.assetFor(id, byteErr);
+                    }
                 }
-            }
-
-            if (sourceBytes.isEmpty() && builtInFile.isEmpty()) {
-                tile->reloadAsset(std::nullopt);
-                continue;
+                if (memoryBytes.isEmpty() && memoryBuiltInFile.isEmpty()) {
+                    tile->reloadAsset(std::nullopt);
+                    continue;
+                }
             }
 
             ++activeDecoders;
@@ -1074,18 +1246,32 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                     --activeDecoders;
                     if (expectedGen == loadGeneration && tile && !watcher->isCanceled()
                         && watcher->future().resultCount() > 0) {
-                        auto prepared = watcher->result();
-                        tile->reloadAsset(prepared ? std::optional(makePlayableAsset(std::move(*prepared)))
-                                                   : std::nullopt);
+                        tile->reloadAsset(watcher->result());
                         syncViewportPlayback();
                     }
                     watcher->deleteLater();
-                    QTimer::singleShot(0, &dialog, pumpHydration);
+                    // Pace tile hydration gently so desktop pet GIF playback never drops frames
+                    QTimer::singleShot(16, &dialog, pumpHydration);
                 });
 
-            const QString fallbackBuiltIn = context.builtInAsset;
             watcher->setFuture(QtConcurrent::run(galleryDecodePool(),
-                [sourceBytes = std::move(sourceBytes), builtInFile, fallbackBuiltIn, isBuiltIn = (id == RoleLibrary::builtInId())]() mutable -> std::optional<PreparedPetAsset> {
+                [dbPath, id, canReadOffThread, sourceBytes = std::move(memoryBytes),
+                 builtInFile = std::move(memoryBuiltInFile), fallbackBuiltIn, isBuiltIn]() mutable -> std::optional<PreparedPetAsset> {
+                    if (canReadOffThread) {
+                        QString readErr;
+                        RoleLibrary ro;
+                        if (ro.openReadOnly(dbPath, readErr)) {
+                            if (auto assigned = ro.actionFor(id, ActionSlot::Idle, readErr)) {
+                                sourceBytes = std::move(assigned->bytes);
+                            } else if (readErr.isEmpty()) {
+                                if (isBuiltIn) {
+                                    builtInFile = fallbackBuiltIn;
+                                } else {
+                                    sourceBytes = ro.assetFor(id, readErr);
+                                }
+                            }
+                        }
+                    }
                     QString decodeErr;
                     if (!sourceBytes.isEmpty()) {
                         auto decoded = decodePetPixels(std::move(sourceBytes), decodeErr);
@@ -1156,6 +1342,7 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
             QSignalBlocker block(multiPetCheck);
             multiPetCheck->setChecked(true);
         }
+        bool nowShown = false;
         if (choice.multiPetEnabled) {
             if (choice.activeRoles.contains(roleId)) {
                 choice.activeRoles.removeAll(roleId);
@@ -1165,6 +1352,7 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
             } else {
                 choice.activeRoles.append(roleId);
                 preferredPrimary = roleId;
+                nowShown = true;
             }
         } else {
             if (choice.activeRoles.size() == 1 && choice.activeRoles.constFirst() == roleId) {
@@ -1173,10 +1361,33 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
             } else {
                 choice.activeRoles = {roleId};
                 preferredPrimary = roleId;
+                nowShown = true;
             }
         }
         syncTileStates();
         notifySelection();
+
+        QString roleName;
+        for (auto* tile : canvas->tiles()) {
+            if (tile->roleId() == roleId) {
+                roleName = tile->displayName();
+                break;
+            }
+        }
+        if (roleName.isEmpty()) {
+            roleName = QStringLiteral("桌宠");
+        }
+        if (nowShown) {
+            const bool tightlyCoversScreen = dialog.isMaximized()
+                || (dialog.screen() && dialog.width() >= dialog.screen()->availableGeometry().width() - 180);
+            toast->showMessage(
+                tightlyCoversScreen
+                    ? QStringLiteral("「%1」已在桌面展示（可移开或关闭窗口查看）").arg(roleName)
+                    : QStringLiteral("「%1」已在桌面展示").arg(roleName),
+                true);
+        } else {
+            toast->showMessage(QStringLiteral("已从桌面收起「%1」").arg(roleName), false);
+        }
     };
 
     rebuildGrid = [&]() -> bool {
@@ -1248,8 +1459,10 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                 auto* actionsAct = menu.addAction(QStringLiteral("配置角色动作…"));
                 QObject::connect(actionsAct, &QAction::triggered, &dialog, [&, tile, id] {
                     if (editRoleActions(library, id, context.builtInAsset, &dialog)) {
-                        QString reloadErr;
-                        tile->reloadAsset(loadRoleAction(library, id, ActionSlot::Idle, context.builtInAsset, reloadErr));
+                        if (tile) {
+                            hydrationQueue.enqueue(tile);
+                            pumpHydration();
+                        }
                         markChanged(id);
                     }
                 });
@@ -1395,12 +1608,25 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    bringDialogReliablyToFront(dialog);
+    QTimer::singleShot(40, &dialog, [&dialog] {
+        if (dialog.isVisible() && !dialog.isActiveWindow()) {
+            bringDialogReliablyToFront(dialog);
+        }
+    });
     loop.exec();
+    gActiveRoleLibraryDialog = nullptr;
     ++loadGeneration;
     hydrationQueue.clear();
     galleryDecodePool()->waitForDone(500);
     return choice;
+}
+
+bool focusOpenRoleLibrary()
+{
+    if (!gActiveRoleLibraryDialog) {
+        return false;
+    }
+    bringDialogReliablyToFront(*gActiveRoleLibraryDialog);
+    return true;
 }

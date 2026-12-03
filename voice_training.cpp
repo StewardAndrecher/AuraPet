@@ -19,6 +19,7 @@
 #include <QPointer>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -60,45 +61,12 @@ const QString asrKeyPrefix = QStringLiteral("aurapet-asr:");
 
 QString pythonForTraining(const QDir& root)
 {
-    const auto custom = qEnvironmentVariable("AURAPET_TRAIN_PYTHON");
-    const QStringList candidates = {
-        custom,
-#ifdef Q_OS_WIN
-        root.filePath(QStringLiteral("voice/runtime/python/python.exe")),
-        QStandardPaths::findExecutable(QStringLiteral("python")),
-        QStandardPaths::findExecutable(QStringLiteral("python3")),
-#else
-        root.filePath(QStringLiteral("voice/runtime/python/bin/python3.12")),
-        QStringLiteral("/opt/homebrew/bin/python3.12"), QStandardPaths::findExecutable(QStringLiteral("python3.12")),
-        QStringLiteral("/opt/homebrew/bin/python3"), QStandardPaths::findExecutable(QStringLiteral("python3")),
-#endif
-    };
-    for (const auto& path : candidates) {
-        const QFileInfo file(path);
-        if (file.isFile() && file.isExecutable()) {
-            return file.absoluteFilePath();
-        }
-    }
-    return {};
+    return findSystemPython3(root.absolutePath()).executable;
 }
 
 QString locateVoiceScript(const QDir& dataDir, const QString& scriptName)
 {
-    const QDir appDir(QCoreApplication::applicationDirPath());
-    const QStringList candidates = {
-        appDir.filePath(QStringLiteral("../Resources/voice/") + scriptName),
-        appDir.filePath(QStringLiteral("voice/") + scriptName),
-        appDir.filePath(QStringLiteral("../voice/") + scriptName),
-        dataDir.filePath(QStringLiteral("voice/") + scriptName),
-        QDir::current().filePath(QStringLiteral("voice/") + scriptName),
-    };
-    for (const auto& path : candidates) {
-        const QFileInfo info(path);
-        if (info.isFile()) {
-            return info.canonicalFilePath();
-        }
-    }
-    return {};
+    return locateBundledVoiceScript(scriptName, dataDir.absolutePath());
 }
 
 QString deriveTranscriptionsUrl(const QString& rawBase)
@@ -409,6 +377,18 @@ VoiceTraining::VoiceTraining(const QString& dataPath) : dataPath_(dataPath)
     });
     connect(&asrProcess_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus state) {
         readAsrOutput();
+        const bool wasInstall = asrInstallMode_;
+        const AsrEngine finishedEngine = asrInstallEngine_;
+        asrInstallMode_ = false;
+        if (wasInstall) {
+            const bool ok = !asrStopping_ && code == 0 && state == QProcess::NormalExit;
+            asrOutput_ += asrStopping_ ? QStringLiteral("\n已取消离线识别引擎安装。")
+                : ok ? QStringLiteral("\n离线识别引擎安装完成，现在可直接点击「自动识别台词」。")
+                     : QStringLiteral("\n离线识别引擎安装未完成，请查看上方日志。");
+            emit changed();
+            emit asrInstallFinished(ok, finishedEngine);
+            return;
+        }
         const bool ok = !asrStopping_ && code == 0 && state == QProcess::NormalExit
             && QFileInfo::exists(asrResultPath_);
         asrOutput_ += asrStopping_ ? QStringLiteral("\n已取消自动识别。")
@@ -440,7 +420,67 @@ bool VoiceTraining::running() const
 
 bool VoiceTraining::transcribing() const
 {
-    return asrProcess_.state() != QProcess::NotRunning;
+    return asrProcess_.state() != QProcess::NotRunning && !asrInstallMode_;
+}
+
+bool VoiceTraining::installingAsr() const
+{
+    return asrProcess_.state() != QProcess::NotRunning && asrInstallMode_;
+}
+
+bool VoiceTraining::isLocalAsrEngineInstalled(AsrEngine engine, const QString& whisperModel) const
+{
+    if (engine == AsrEngine::CloudApi) {
+        return true;
+    }
+    if (dataPath_.isEmpty()) {
+        return false;
+    }
+    const QDir cacheDir(QDir(dataPath_).filePath(QStringLiteral("voice-asr/runtime")));
+    auto venvPyExists = [&](const QString& venvName) {
+#ifdef Q_OS_WIN
+        return QFileInfo(cacheDir.filePath(venvName + QStringLiteral("/Scripts/python.exe"))).isFile();
+#else
+        return QFileInfo(cacheDir.filePath(venvName + QStringLiteral("/bin/python"))).isFile();
+#endif
+    };
+    if (engine == AsrEngine::SenseVoiceOnnx) {
+        if (!venvPyExists(QStringLiteral("sensevoice-venv"))
+            || !QFileInfo(cacheDir.filePath(QStringLiteral("sensevoice-venv.deps.txt"))).isFile()) {
+            return false;
+        }
+        const QDir modelDir(cacheDir.filePath(QStringLiteral("models/sensevoice-int8-2024-07-17")));
+        const QFileInfo onnx(modelDir.filePath(QStringLiteral("model.int8.onnx")));
+        const QFileInfo tokens(modelDir.filePath(QStringLiteral("tokens.txt")));
+        return onnx.isFile() && onnx.size() > 50LL * 1024 * 1024 && tokens.isFile() && tokens.size() > 1000;
+    }
+
+    if (!venvPyExists(QStringLiteral("whisper-venv"))
+        || !QFileInfo(cacheDir.filePath(QStringLiteral("whisper-venv.deps.txt"))).isFile()) {
+        return false;
+    }
+    const QDir fwRoot(cacheDir.filePath(QStringLiteral("models/faster-whisper")));
+    if (!fwRoot.exists()) {
+        return false;
+    }
+    QString safeModel = whisperModel.trimmed();
+    if (safeModel.isEmpty()) {
+        safeModel = QStringLiteral("large-v3-turbo");
+    }
+    safeModel.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("_"));
+    const QFileInfo directBin(fwRoot.filePath(safeModel + QStringLiteral("/model.bin")));
+    if (directBin.isFile() && directBin.size() > 50LL * 1024 * 1024) {
+        return true;
+    }
+    QDirIterator it(fwRoot.absolutePath(), {QStringLiteral("model.bin")}, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QFileInfo binInfo(it.next());
+        if (binInfo.size() > 50LL * 1024 * 1024
+            && QFileInfo(binInfo.dir().filePath(QStringLiteral("config.json"))).isFile()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 QString VoiceTraining::folderFor(const QString& roleId) const
@@ -459,6 +499,9 @@ QString VoiceTraining::folderFor(const QString& roleId) const
 
 QString VoiceTraining::logFor(const QString& roleId) const
 {
+    if (installingAsr()) {
+        return asrOutput_;
+    }
     if (roleId == asrRoleId_ && (transcribing() || !asrOutput_.isEmpty()) && (!running() || roleId != roleId_)) {
         if (roleId == roleId_ && !output_.isEmpty()) {
             return asrOutput_ + QStringLiteral("\n\n") + output_;
@@ -510,8 +553,8 @@ bool VoiceTraining::start(const QString& roleId, QString& error)
 bool VoiceTraining::start(const QString& roleId, TrainingBackendId backend,
                           const GptSovitsTrainingConfig& gsvConfig, QString& error)
 {
-    if (running() || transcribing() || dataPath_.isEmpty()) {
-        error = QStringLiteral("已有训练或自动识别任务在运行，或本机数据目录不可用。");
+    if (running() || transcribing() || installingAsr() || dataPath_.isEmpty()) {
+        error = QStringLiteral("已有训练、识别或环境安装任务在运行，或本机数据目录不可用。");
         return false;
     }
     const QDir data(dataPath_);
@@ -520,10 +563,12 @@ bool VoiceTraining::start(const QString& roleId, TrainingBackendId backend,
         ? QStringLiteral("train_gptsovits.py")
         : QStringLiteral("train_role.py");
     const auto script = locateVoiceScript(data, scriptName);
-    if (python.isEmpty() || script.isEmpty()) {
-        error = (backend == TrainingBackendId::GptSovitsV2Pro)
-            ? QStringLiteral("需要可用的 Python 3 运行时及 voice/train_gptsovits.py。")
-            : QStringLiteral("训练需要 Python 3.11 或 3.12。安装语音运行时或 Homebrew Python 后重试。");
+    if (python.isEmpty()) {
+        error = QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。安装完成后无需重启 AuraPet，直接重试即可。");
+        return false;
+    }
+    if (script.isEmpty()) {
+        error = QStringLiteral("未找到训练脚本 voice/%1，请确认安装包完整。").arg(scriptName);
         return false;
     }
     const auto key = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))
@@ -558,6 +603,7 @@ bool VoiceTraining::start(const QString& roleId, TrainingBackendId backend,
     } else {
         args << QStringLiteral("--cache") << data.filePath(QStringLiteral("voice-training/runtime"));
     }
+    process_.setProcessEnvironment(buildRefreshedPythonEnvironment(python));
     process_.start(python, args);
     return true;
 }
@@ -573,8 +619,8 @@ void VoiceTraining::cancel()
 bool VoiceTraining::startTranscription(const QString& roleId, const AsrConfig& config,
                                        const QString& resolvedApiUrl, const QString& apiKey, QString& error)
 {
-    if (running() || transcribing() || dataPath_.isEmpty()) {
-        error = QStringLiteral("已有识别或训练任务在运行，或本机数据目录不可用。");
+    if (running() || transcribing() || installingAsr() || dataPath_.isEmpty()) {
+        error = QStringLiteral("已有识别、训练或环境安装任务在运行，或本机数据目录不可用。");
         return false;
     }
     static const QRegularExpression safeRole(QStringLiteral("\\A[A-Za-z0-9_-]{1,64}\\z"));
@@ -585,8 +631,12 @@ bool VoiceTraining::startTranscription(const QString& roleId, const AsrConfig& c
     const QDir data(dataPath_);
     const auto python = pythonForTraining(data);
     const auto script = locateVoiceScript(data, QStringLiteral("transcribe_role.py"));
-    if (python.isEmpty() || script.isEmpty()) {
-        error = QStringLiteral("自动识别需要可用的 Python 3 运行时及 voice/transcribe_role.py。");
+    if (python.isEmpty()) {
+        error = QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。安装完成后无需重启 AuraPet，直接重试即可。");
+        return false;
+    }
+    if (script.isEmpty()) {
+        error = QStringLiteral("未找到语音识别脚本 voice/transcribe_role.py，请确认安装包完整。");
         return false;
     }
     const QDir jobDir(data.filePath(QStringLiteral("voice-asr/jobs/") + roleId));
@@ -600,6 +650,7 @@ bool VoiceTraining::startTranscription(const QString& roleId, const AsrConfig& c
     asrResultPath_ = jobDir.filePath(stamp + QStringLiteral(".json"));
     asrOutput_ = QStringLiteral("正在启动多语种语音自动识别…\n");
     asrStopping_ = false;
+    asrInstallMode_ = false;
 
     QString engineArg = QStringLiteral("sensevoice");
     if (config.engine == AsrEngine::FasterWhisperTurbo) {
@@ -629,11 +680,7 @@ bool VoiceTraining::startTranscription(const QString& roleId, const AsrConfig& c
         args.append(config.cloudModel.isEmpty() ? QStringLiteral("whisper-1") : config.cloudModel);
     }
 
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-#ifdef Q_OS_MACOS
-    const QString curPath = env.value(QStringLiteral("PATH"));
-    env.insert(QStringLiteral("PATH"), QStringLiteral("/opt/homebrew/bin:/usr/local/bin:") + curPath);
-#endif
+    QProcessEnvironment env = buildRefreshedPythonEnvironment(python);
     if (config.engine == AsrEngine::CloudApi && !apiKey.isEmpty()) {
         env.insert(QStringLiteral("AURAPET_ASR_API_KEY"), apiKey);
     } else {
@@ -647,7 +694,67 @@ bool VoiceTraining::startTranscription(const QString& roleId, const AsrConfig& c
 
 void VoiceTraining::cancelTranscription()
 {
-    if (transcribing()) {
+    if (transcribing() || installingAsr()) {
+        asrStopping_ = true;
+        asrProcess_.terminate();
+    }
+}
+
+bool VoiceTraining::startAsrInstall(const QString& roleId, const AsrConfig& config, QString& error)
+{
+    if (config.engine == AsrEngine::CloudApi) {
+        error = QStringLiteral("云端转写 API 无需本地安装。");
+        return false;
+    }
+    if (running() || transcribing() || installingAsr() || dataPath_.isEmpty()) {
+        error = QStringLiteral("已有训练、识别或安装任务在运行，或本机数据目录不可用。");
+        return false;
+    }
+    const QDir data(dataPath_);
+    const auto python = pythonForTraining(data);
+    const auto script = locateVoiceScript(data, QStringLiteral("transcribe_role.py"));
+    if (python.isEmpty()) {
+        error = QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。安装完成后无需重启 AuraPet，直接重试即可。");
+        return false;
+    }
+    if (script.isEmpty()) {
+        error = QStringLiteral("未找到语音识别脚本 voice/transcribe_role.py，请确认安装包完整。");
+        return false;
+    }
+    const QString engineArg = (config.engine == AsrEngine::FasterWhisperTurbo)
+        ? QStringLiteral("whisper")
+        : QStringLiteral("sensevoice");
+    const QString engineLabel = (config.engine == AsrEngine::FasterWhisperTurbo)
+        ? QStringLiteral("Whisper large-v3-turbo（约 1.5GB）")
+        : QStringLiteral("SenseVoiceSmall（约 230MB）");
+
+    asrRoleId_ = roleId;
+    asrResultPath_.clear();
+    asrInstallMode_ = true;
+    asrInstallEngine_ = config.engine;
+    asrStopping_ = false;
+    asrOutput_ = QStringLiteral("正在一键下载安装离线台词识别引擎：%1…\n").arg(engineLabel);
+
+    QStringList args = {
+        QStringLiteral("-u"), script,
+        QStringLiteral("--install-only"),
+        QStringLiteral("--engine"), engineArg,
+        QStringLiteral("--cache"), data.filePath(QStringLiteral("voice-asr/runtime")),
+    };
+    if (config.engine == AsrEngine::FasterWhisperTurbo) {
+        args << QStringLiteral("--whisper-model")
+             << (config.whisperModel.isEmpty() ? QStringLiteral("large-v3-turbo") : config.whisperModel);
+    }
+
+    asrProcess_.setProcessEnvironment(buildRefreshedPythonEnvironment(python));
+    asrProcess_.start(python, args);
+    emit changed();
+    return true;
+}
+
+void VoiceTraining::cancelAsrInstall()
+{
+    if (installingAsr()) {
         asrStopping_ = true;
         asrProcess_.terminate();
     }
@@ -731,6 +838,10 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     enginePicker->setCurrentIndex(qMax(0, enginePicker->findData(static_cast<int>(asrConfig.engine))));
     asrBar->addWidget(enginePicker, 1);
 
+    auto* asrInstallBtn = new QPushButton(corpus);
+    asrInstallBtn->setObjectName(QStringLiteral("installAsrEngine"));
+    asrBar->addWidget(asrInstallBtn);
+
     auto* onlyMissingCheck = new QCheckBox(QStringLiteral("仅识别待填写"), corpus);
     onlyMissingCheck->setChecked(asrConfig.onlyMissing);
     onlyMissingCheck->setToolTip(QStringLiteral("取消勾选将重新识别并覆盖已有台词"));
@@ -811,8 +922,12 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
         const auto roleId = selectedRole();
         const bool trainingHere = training.running() && training.roleId() == roleId;
         const bool asrHere = training.transcribing() && training.transcriptionRoleId() == roleId;
-        const bool busyAny = training.running() || training.transcribing();
-        const bool cloudSelected = static_cast<AsrEngine>(enginePicker->currentData().toInt()) == AsrEngine::CloudApi;
+        const bool asrInstalling = training.installingAsr();
+        const bool busyAny = training.running() || training.transcribing() || asrInstalling;
+        const auto currentAsrEngine = static_cast<AsrEngine>(enginePicker->currentData().toInt());
+        const bool cloudSelected = currentAsrEngine == AsrEngine::CloudApi;
+        const bool localAsrReady = cloudSelected
+            || training.isLocalAsrEngineInstalled(currentAsrEngine, asrConfig.whisperModel);
         const bool gsvTrainSelected = static_cast<TrainingBackendId>(trainEnginePicker->currentData().toInt()) == TrainingBackendId::GptSovitsV2Pro;
 
         start->setEnabled(count > 0 && count > missing && !busyAny);
@@ -821,6 +936,32 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
         reveal->setEnabled(!training.folderFor(roleId).isEmpty());
         enginePicker->setEnabled(!busyAny);
         onlyMissingCheck->setEnabled(!busyAny);
+        asrInstallBtn->setVisible(!cloudSelected);
+        if (asrInstalling) {
+            asrInstallBtn->setText(QStringLiteral("取消安装"));
+            asrInstallBtn->setEnabled(true);
+            asrInstallBtn->setToolTip(QStringLiteral("正在下载安装离线台词识别引擎，点击可取消"));
+        } else if (localAsrReady) {
+            asrInstallBtn->setText(QStringLiteral("已安装 · 修复"));
+            asrInstallBtn->setEnabled(!busyAny);
+            asrInstallBtn->setToolTip(QStringLiteral("当前离线识别引擎与模型权重已就绪；若识别异常可点击检查并修复"));
+        } else {
+            asrInstallBtn->setText(QStringLiteral("一键下载安装"));
+            asrInstallBtn->setEnabled(!busyAny);
+            asrInstallBtn->setToolTip(currentAsrEngine == AsrEngine::FasterWhisperTurbo
+                ? QStringLiteral("一键创建隔离环境并下载 Whisper large-v3-turbo 离线模型（约 1.5GB，自动切换国内镜像）")
+                : QStringLiteral("一键创建隔离环境并下载 SenseVoiceSmall 离线模型（约 230MB，自动切换国内镜像）"));
+        }
+        if (cloudSelected) {
+            hint->setText(QStringLiteral(
+                "导入目录会自动匹配同名 .txt/.lab 台词；当前为云端转写 API（0MB 本地占用），双击任意行仍可手动微调。"));
+        } else if (!localAsrReady) {
+            hint->setText(QStringLiteral(
+                "提示：当前所选离线识别引擎尚未安装，请点击上方「一键下载安装」（自动支持国内镜像源）；安装完成后即可离线识别中/日/英台词。"));
+        } else {
+            hint->setText(QStringLiteral(
+                "离线识别引擎已就绪；导入目录会自动匹配同名 .txt/.lab 台词，缺少台词时可直接一键自动识别（支持中/日/英），双击任意行仍可手动微调。"));
+        }
         cloudConfigBtn->setVisible(cloudSelected);
         cloudConfigBtn->setEnabled(!busyAny);
         trainEnginePicker->setEnabled(!busyAny);
@@ -1036,6 +1177,40 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
                     .arg(!failed.isEmpty() ? QStringLiteral("，%1 段识别失败（详见任务日志）").arg(failed.size()) : QString{}));
         });
 
+    QObject::connect(&training, &VoiceTraining::asrInstallFinished, &dialog,
+        [&](bool ok, AsrEngine finishedEngine) {
+            update();
+            const QString name = (finishedEngine == AsrEngine::FasterWhisperTurbo)
+                ? QStringLiteral("Whisper large-v3-turbo")
+                : QStringLiteral("SenseVoiceSmall");
+            if (ok) {
+                QMessageBox::information(&dialog, QStringLiteral("台词识别引擎安装完成"),
+                    QStringLiteral("%1 本地离线环境与模型权重已就绪，现在可直接点击「自动识别台词」。").arg(name));
+            } else {
+                showLog->setChecked(true);
+                const QString tail = training.transcriptionOutput().trimmed().right(600);
+                if (!tail.contains(QStringLiteral("已取消离线识别引擎安装"))) {
+                    QMessageBox::warning(&dialog, QStringLiteral("台词识别引擎安装未完成"),
+                        tail.isEmpty() ? QStringLiteral("请查看下方任务日志了解失败原因。") : tail);
+                }
+            }
+        });
+
+    QObject::connect(asrInstallBtn, &QPushButton::clicked, &dialog, [&] {
+        if (training.installingAsr()) {
+            training.cancelAsrInstall();
+            return;
+        }
+        asrConfig.engine = static_cast<AsrEngine>(enginePicker->currentData().toInt());
+        saveAsrConfig(settings, asrConfig);
+        QString failure;
+        if (training.startAsrInstall(selectedRole(), asrConfig, failure)) {
+            showLog->setChecked(true);
+        } else {
+            QMessageBox::warning(&dialog, QStringLiteral("无法安装台词识别引擎"), failure);
+        }
+    });
+
     QObject::connect(enginePicker, &QComboBox::currentIndexChanged, &dialog, [&] {
         asrConfig.engine = static_cast<AsrEngine>(enginePicker->currentData().toInt());
         saveAsrConfig(settings, asrConfig);
@@ -1165,7 +1340,7 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     QObject::connect(recordings, &QTreeWidget::itemDoubleClicked, &dialog, [&](QTreeWidgetItem* item) {
         const auto roleId = selectedRole();
         const auto key = item->data(0, Qt::UserRole).toString();
-        if (key.isEmpty() || training.running() || training.transcribing()) {
+        if (key.isEmpty() || training.running() || training.transcribing() || training.installingAsr()) {
             return;
         }
         QString failure;

@@ -7,7 +7,9 @@
 #include "settings_store.h"
 #include "space_transit.h"
 
+#include <QApplication>
 #include <QDateTime>
+#include <QDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QMessageBox>
@@ -18,6 +20,80 @@
 #include <QTimer>
 
 #include <utility>
+
+namespace {
+void nudgePetVisibleBesideActiveDialog(PetWindow& pet, const QList<QRect>& occupied)
+{
+    QDialog* activeDlg = qobject_cast<QDialog*>(QApplication::activeWindow());
+    if (!activeDlg || !activeDlg->isVisible()) {
+        return;
+    }
+    const QRect dlgRect = activeDlg->frameGeometry();
+    const QRect petRect = pet.frameGeometry();
+    const double petArea = qMax(1.0, double(petRect.width()) * double(petRect.height()));
+    const QRect overlap = petRect.intersected(dlgRect);
+    const double coveredRatio = overlap.isEmpty() ? 0.0 : (double(overlap.width()) * overlap.height()) / petArea;
+    if (coveredRatio < 0.38) {
+        return;
+    }
+    const QScreen* screen = activeDlg->screen() ? activeDlg->screen() : QGuiApplication::primaryScreen();
+    if (!screen) {
+        return;
+    }
+    const QRect area = screen->availableGeometry();
+    const int pw = pet.width();
+    const int ph = pet.height();
+    const int margin = 12;
+    const int clampedY = qBound(area.top() + 8, qMax(dlgRect.bottom() - ph, dlgRect.center().y() - ph / 2),
+                                qMax(area.top() + 8, area.bottom() - ph - 8));
+    const int clampedX = qBound(area.left() + 8, dlgRect.center().x() - pw / 2,
+                                qMax(area.left() + 8, area.right() - pw - 8));
+
+    const QList<QPoint> candidates = {
+        QPoint(dlgRect.right() + margin, clampedY),
+        QPoint(dlgRect.left() - pw - margin, clampedY),
+        QPoint(clampedX, dlgRect.bottom() + margin),
+        QPoint(clampedX, dlgRect.top() - ph - margin),
+    };
+    for (const QPoint& pt : candidates) {
+        const QPoint bounded(qBound(area.left(), pt.x(), qMax(area.left(), area.right() - pw + 1)),
+                             qBound(area.top(), pt.y(), qMax(area.top(), area.bottom() - ph + 1)));
+        const QRect candRect(bounded, QSize(pw, ph));
+        const QRect candOverlap = candRect.intersected(dlgRect);
+        const double candCovered = candOverlap.isEmpty()
+            ? 0.0
+            : (double(candOverlap.width()) * candOverlap.height()) / petArea;
+        if (candCovered >= 0.25) {
+            continue;
+        }
+        bool hitsOther = false;
+        for (const QRect& other : occupied) {
+            if (candRect.adjusted(16, 16, -16, -16).intersects(other.adjusted(16, 16, -16, -16))) {
+                hitsOther = true;
+                break;
+            }
+        }
+        if (!hitsOther) {
+            pet.placeAt(bounded, false);
+            return;
+        }
+    }
+    // Second pass ignoring peer overlap if at least one side clears the dialog cleanly.
+    for (const QPoint& pt : candidates) {
+        const QPoint bounded(qBound(area.left(), pt.x(), qMax(area.left(), area.right() - pw + 1)),
+                             qBound(area.top(), pt.y(), qMax(area.top(), area.bottom() - ph + 1)));
+        const QRect candRect(bounded, QSize(pw, ph));
+        const QRect candOverlap = candRect.intersected(dlgRect);
+        const double candCovered = candOverlap.isEmpty()
+            ? 0.0
+            : (double(candOverlap.width()) * candOverlap.height()) / petArea;
+        if (candCovered < 0.25) {
+            pet.placeAt(bounded, false);
+            return;
+        }
+    }
+}
+} // namespace
 
 PetLifecycleController::PetLifecycleController(DesktopPetManager& manager)
     : manager_(manager)
@@ -326,6 +402,10 @@ void PetLifecycleController::applyActiveRoles(const QStringList& requestedIds, b
             auto created = std::make_unique<PetInstance>(manager_, id);
             QString err;
             if (created->initialize(occupied, err)) {
+                if (libraryDialogOpen_ && created->window().isVisible()) {
+                    nudgePetVisibleBesideActiveDialog(created->window(), occupied);
+                    created->window().playBounce();
+                }
                 ordered.push_back(std::move(created));
             } else {
                 QMessageBox::warning(nullptr, QStringLiteral("无法展示桌宠"), err);
@@ -370,6 +450,7 @@ void PetLifecycleController::handleRoleRemoved(const QString& roleId)
 void PetLifecycleController::openRoleLibrary(const QString& preferredRole)
 {
     if (libraryDialogOpen_) {
+        focusOpenRoleLibrary();
         return;
     }
     if (!manager_.library().available()) {

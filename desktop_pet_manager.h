@@ -7,6 +7,8 @@
 
 #ifdef Q_OS_MACOS
 #include "mac_window_layer.h"
+#elif defined(Q_OS_WIN)
+#include "win_window_layer.h"
 #endif
 
 #include <QObject>
@@ -81,6 +83,8 @@ public:
     void setSpaceTransitMode(SpaceTransitMode mode);
     bool allAlwaysOnTop() const;
     void setAllAlwaysOnTop(bool enabled);
+    std::optional<PetWindowLayerMode> uniformLayerMode() const;
+    void setAllLayerMode(PetWindowLayerMode mode);
     bool showActivityMeter() const;
     void setShowActivityMeter(bool enabled);
     bool chatRoleWaitCue() const;
@@ -114,6 +118,8 @@ public:
     void setPrimaryScreenOnly(bool primaryOnly);
 #ifdef Q_OS_MACOS
     MacWindowLayerCoordinator& windowLayers() { return windowLayers_; }
+#elif defined(Q_OS_WIN)
+    WinWindowLayerCoordinator& windowLayers() { return windowLayers_; }
 #endif
     void moveAllToDisplay(const QScreen* screen);
     void clampAllToScreen();
@@ -165,6 +171,8 @@ private:
     PetBlackboard blackboard_;
 #ifdef Q_OS_MACOS
     MacWindowLayerCoordinator windowLayers_;
+#elif defined(Q_OS_WIN)
+    WinWindowLayerCoordinator windowLayers_;
 #endif
     std::unique_ptr<HotkeyPreferencesBridge> hotkeyBridge_;
     QPointer<PreferencesDialog> preferencesDialog_;

@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/voice">
+        <file>setup_qwen.py</file>
+        <file>setup_gptsovits.py</file>
+        <file>server.py</file>
+        <file>metal_backend.py</file>
+        <file>requirements.txt</file>
+        <file>train_gptsovits.py</file>
+        <file>train_role.py</file>
+        <file>transcribe_role.py</file>
+    </qresource>
+</RCC>

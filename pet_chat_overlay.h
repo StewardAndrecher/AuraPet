@@ -38,10 +38,12 @@ public:
     void setSpaceTransitTarget(const QPoint& landingPos);
     void endSpaceTransit();
     void dismissProactiveSpeech();
+    void expectInteractiveSpeech(bool pending = true);
     void sayFixed(const QString& sentence);
-    void sayRandom(const QString& sentence, const QByteArray& recording = {});
+    void sayRandom(const QString& sentence, const QByteArray& recording = {}, bool userTriggered = false);
     void sayBanter(const QString& sentence);
     QList<QRectF> activeExclusionRects() const;
+    bool isWaitingReply() const { return waitingReply_; }
     bool isBusyOrSpeaking() const;
     void reset();
     std::function<bool(const QKeyEvent&)> zoomRequested;
@@ -66,17 +68,19 @@ private:
     void sendInput();
     void stopActiveReply();
     void beginWaitingFeedback();
+    void beginVoiceWaitFeedback(bool interactiveAck);
     void setWaitStage(WaitStage stage);
     void revealThinkingBubble(bool withRoleCue);
+    void revealThinkingBubbleWithCue(const QString& cueText);
     void clearWaitingFeedback();
     void showSpeech(const QString& text, bool generating);
-    void showChatError(const QString& error);
+    void showChatError(const QString& error, bool showInBubble = true);
     void scheduleSpeechHide();
     void playQueuedSpeech();
-    void presentSpeech(const QString& sentence, bool proactive, const QByteArray& recording = {});
+    void presentSpeech(const QString& sentence, bool proactive, const QByteArray& recording = {}, bool userTriggered = false);
     void hideSpeech();
     void fitInput(const QRect& area);
-    void positionPanels();
+    void positionPanels(bool refitInput = true);
     void updateActivity();
     bool handleEscape(QEvent* event, bool composing);
 
@@ -92,9 +96,12 @@ private:
     QTimer hideBubble_;
     QTimer streamRefresh_;
     QTimer summaryClock_;
+    QTimer organizeDelayTimer_;
     QTimer thinkingRevealTimer_;
     QTimer roleCueTimer_;
     QTimer slowWaitTimer_;
+    QTimer voiceSlowTimer_;
+    QTimer voiceLongTimer_;
     QString pendingPrompt_;
     QString pendingSpeech_;
     QString fullSpeech_;
@@ -114,6 +121,7 @@ private:
     bool inputShown_ = false;
     bool meterShown_ = false;
     bool proactiveSpeech_ = false;
+    bool interactiveSpeechPending_ = false;
     bool active_ = false;
     bool pointerWasAway_ = false;
 };

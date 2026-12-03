@@ -1,5 +1,6 @@
 #include "app_diagnostics.h"
 #include "app_updater.h"
+#include "background_network.h"
 #include "desktop_application.h"
 #include "desktop_pet_manager.h"
 #include "focus_session.h"
@@ -20,6 +21,7 @@
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QIcon>
 #include <QLocale>
 #include <QMenu>
@@ -77,6 +79,10 @@ QIcon menuBarIcon()
 
 int main(int argc, char* argv[])
 {
+    QCoreApplication::setAttribute(Qt::AA_CompressHighFrequencyEvents, true);
+#ifdef Q_OS_WIN
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+#endif
     DesktopApplication app(argc, argv);
     AppDiagnostics::installCrashHandler();
     app.setApplicationName(QStringLiteral("AuraPet"));
@@ -331,6 +337,7 @@ int main(int argc, char* argv[])
         });
     }
     QTimer::singleShot(300, &manager, [] {
+        BackgroundNetwork::warmupAsync();
         SpeechPlayback::warmupNetworkAsync();
     });
     QTimer::singleShot(3500, &manager, [] {

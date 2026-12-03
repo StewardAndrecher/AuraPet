@@ -27,3 +27,4 @@ struct RoleLibraryChoice {
 };
 
 RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& context, QWidget* parent = nullptr);
+bool focusOpenRoleLibrary();
