@@ -259,7 +259,7 @@ void PetFormationController::restoreAfterScreenSwitch()
         return;
     }
     const QScreen* screen = leader->window().screen() ? leader->window().screen() : QGuiApplication::primaryScreen();
-    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1440, 900);
+    const QRect area = availableGeometryOrFallback(screen);
 
     QPointF baseAnchor = leader->window().visualAnchorGlobal() - offsets_.value(leader->roleId());
     QHash<PetInstance*, QPointF> idealAnchors;
@@ -480,7 +480,7 @@ void PetFormationController::tickFollow()
         refPet = pets.front().get();
     }
     const QScreen* screen = (refPet && refPet->window().screen()) ? refPet->window().screen() : QGuiApplication::primaryScreen();
-    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1440, 900);
+    const QRect area = availableGeometryOrFallback(screen);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const bool dragging = !draggedRoleId_.isEmpty();
     const bool reflow = edgeReflow();
@@ -586,7 +586,7 @@ void PetFormationController::updatePositions(bool immediate)
     }
 
     const QScreen* screen = centerPet->window().screen() ? centerPet->window().screen() : QGuiApplication::primaryScreen();
-    const QRect area = screen ? screen->availableGeometry() : QRect(0, 0, 1440, 900);
+    const QRect area = availableGeometryOrFallback(screen);
     const bool reflow = edgeReflow();
 
     offsets_.clear();

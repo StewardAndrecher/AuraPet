@@ -80,7 +80,7 @@ PetPersonalityPreset inferPersonalityPreset(const QString& roleName, const QJson
         corpus += u' ' + line.toString();
     }
     if (corpus.contains(QStringLiteral("冷静")) || corpus.contains(QStringLiteral("克制"))
-        || corpus.contains(QStringLiteral("凯尔希")) || corpus.contains(QStringLiteral("理性"))) {
+        || corpus.contains(QStringLiteral("沉着")) || corpus.contains(QStringLiteral("理性"))) {
         return PetPersonalityPreset::Calm;
     }
     if (corpus.contains(QStringLiteral("活泼")) || corpus.contains(QStringLiteral("粘人"))

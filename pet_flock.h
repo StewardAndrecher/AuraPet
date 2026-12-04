@@ -17,7 +17,7 @@
 #include <vector>
 
 enum class PetPersonalityPreset {
-    Calm = 0,     // 冷静克制（如凯尔希）
+    Calm = 0,     // 冷静克制
     Lively = 1,   // 活泼粘人
     Casual = 2,   // 随和日常（默认）
     Curious = 3   // 好奇探索

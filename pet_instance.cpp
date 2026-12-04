@@ -1680,10 +1680,17 @@ void PetInstance::buildContextMenu()
     // 3. Assets, Preferences & Visibility
     auto* assetsMenu = contextMenu_.addMenu(QStringLiteral("导入与备份"));
     assignMenuGlyph(assetsMenu->menuAction(), MenuGlyph::ImportBackup);
+#ifdef Q_OS_MACOS
     connect(assetsMenu->addAction(QStringLiteral("导入图片或动图（智能抠图）…")),
             &QAction::triggered, &window_, [this] {
                 QTimer::singleShot(0, &manager_, [mgr = &manager_] { mgr->pickAndImportAsset(true); });
             });
+#else
+    connect(assetsMenu->addAction(QStringLiteral("导入图片或动图…")),
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &manager_, [mgr = &manager_] { mgr->pickAndImportAsset(false); });
+            });
+#endif
     connect(assetsMenu->addAction(QStringLiteral("原样导入并播放…")),
             &QAction::triggered, &window_, [this] {
                 QTimer::singleShot(0, &manager_, [mgr = &manager_] { mgr->pickAndImportAsset(false); });
@@ -1790,11 +1797,13 @@ void PetInstance::populateSubmenu(QMenu& sub)
     roamAct->setChecked(roaming());
     connect(roamAct, &QAction::toggled, &window_, [this](bool on) { setRoaming(on); });
 
+#ifdef Q_OS_MACOS
     auto* followAct = sub.addAction(QStringLiteral("跟随切换桌面"));
     followAct->setCheckable(true);
     followAct->setChecked(followAllSpaces_);
     followAct->setToolTip(QStringLiteral("切换桌面时从较近一侧跃入新桌面并停靠在近端"));
     connect(followAct, &QAction::toggled, &window_, [this](bool on) { setFollowAllSpaces(on); });
+#endif
 
     auto* layerSub = sub.addMenu(QStringLiteral("窗口浮现层级"));
     auto* subLayerGroup = new QActionGroup(layerSub);

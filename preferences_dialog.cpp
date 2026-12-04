@@ -326,7 +326,11 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     stack->addWidget(wrapScrollablePage(generalContainer, generalLayout, stack));
     generalLayout->addWidget(makePageTitle(
         QStringLiteral("常规与外观"),
+#ifdef Q_OS_MACOS
         QStringLiteral("调整活力条显示、专注计时表现与跨桌面切换动画。"),
+#else
+        QStringLiteral("调整活力条显示与专注计时表现。"),
+#endif
         generalContainer));
 
     auto* displayGroup = new QGroupBox(QStringLiteral("桌面显示"), generalContainer);
@@ -348,6 +352,7 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     focusBox->addWidget(makeHintLabel(QStringLiteral("专注计时期间桌宠保持静音且不主动弹窗；可选择原地轻柔微动或完全静止。"), focusGroup));
     generalLayout->addWidget(focusGroup);
 
+#ifdef Q_OS_MACOS
     auto* transitGroup = new QGroupBox(QStringLiteral("跨桌面进入动作"), generalContainer);
     auto* transitBox = new QVBoxLayout(transitGroup);
     auto* transitMixedRadio = new QRadioButton(QStringLiteral("随机组合（跳动与正常移动）"), transitGroup);
@@ -362,15 +367,18 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     transitBox->addWidget(transitWalkRadio);
     transitBox->addWidget(makeHintLabel(QStringLiteral("开启「跟随桌面」后，切换 macOS 桌面空间时桌宠入场的动作风格。"), transitGroup));
     generalLayout->addWidget(transitGroup);
+#endif
     generalLayout->addStretch(1);
 
     connect(showMeterCheck, &QCheckBox::toggled, this, [this](bool on) { manager_.setShowActivityMeter(on); });
     connect(focusBtnGroup, &QButtonGroup::idClicked, this, [this](int id) {
         manager_.setFocusMotionPolicy(static_cast<FocusMotionPolicy>(id));
     });
+#ifdef Q_OS_MACOS
     connect(transitBtnGroup, &QButtonGroup::idClicked, this, [this](int id) {
         manager_.setSpaceTransitMode(static_cast<SpaceTransitMode>(id));
     });
+#endif
 
     // =========================================================================
     // Page 1: 行为与频率
@@ -686,7 +694,7 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
     shortcutForm->setSpacing(6);
     for (const auto& pair : hotkeys_.shortcuts) {
         auto* chordLbl = new QLabel(pair.first, hotkeyGroup);
-        chordLbl->setStyleSheet(QStringLiteral("font-family: Menlo, monospace; font-weight: 600;"));
+        chordLbl->setStyleSheet(QStringLiteral("font-family: Menlo, Consolas, 'Cascadia Mono', monospace; font-weight: 600;"));
         shortcutForm->addRow(chordLbl, new QLabel(pair.second, hotkeyGroup));
     }
     hotkeyBox->addLayout(shortcutForm);
@@ -980,10 +988,12 @@ PreferencesDialog::PreferencesDialog(DesktopPetManager& manager,
             QSignalBlocker b(focusBtnGroup);
             btn->setChecked(true);
         }
+#ifdef Q_OS_MACOS
         if (auto* btn = transitBtnGroup->button(static_cast<int>(manager_.spaceTransitMode()))) {
             QSignalBlocker b(transitBtnGroup);
             btn->setChecked(true);
         }
+#endif
 
         loadTuningIntoUi(manager_.behaviorTuning());
 

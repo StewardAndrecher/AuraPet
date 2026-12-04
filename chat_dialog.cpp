@@ -72,7 +72,11 @@ void configureChat(QSettings& settings, QWidget* parent)
         } else if (settings.value(localKeySetting).toBool()) {
             secret->setPlaceholderText(QStringLiteral("已保存，留空继续使用"));
         } else {
+#ifdef Q_OS_MACOS
             secret->setPlaceholderText(QStringLiteral("旧版钥匙串密钥，可重新输入以保存到本机账户"));
+#else
+            secret->setPlaceholderText(QStringLiteral("已检测到旧版凭据，可重新输入以保存到本机账户"));
+#endif
         }
     };
     showKeyPlaceholder();

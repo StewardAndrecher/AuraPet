@@ -163,9 +163,7 @@ void PetLifecycleController::wireSpaceSwitchCoordinator()
         manager_.formationController().onSpaceSwitchScheduled(scheduledCount);
 
         for (const auto& group : std::as_const(groups)) {
-            const QRect workArea = group.screen
-                ? group.screen->availableGeometry()
-                : QRect(0, 0, 1440, 900);
+            const QRect workArea = availableGeometryOrFallback(group.screen);
             const SpaceTransitMode transitMode = manager_.stored().spaceTransitMode();
             std::vector<SpaceTransitInput> inputs;
             inputs.reserve(static_cast<size_t>(group.pets.size()));

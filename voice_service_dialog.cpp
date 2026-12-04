@@ -1,4 +1,5 @@
 #include "voice_service_dialog.h"
+#include "background_task.h"
 #include "mac_companion_services.h"
 #include "settings_store.h"
 #include "speech_playback.h"
@@ -360,7 +361,13 @@ void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& se
     });
 
     const auto resolveRuntimeOrWarn = [&](const QString& actionTitle, QString& outPython, QString& outScript) -> bool {
-        const PythonDiscoveryResult pyRes = findSystemPython3();
+        auto probed = waitForBackground<PythonDiscoveryResult>(
+            dialog, QStringLiteral("正在检测本机 Python 环境…"),
+            [](QPromise<PythonDiscoveryResult>&) { return findSystemPython3(); });
+        if (!probed) {
+            return false;
+        }
+        const PythonDiscoveryResult pyRes = *probed;
         if (pyRes.executable.isEmpty()) {
             QMessageBox::warning(&dialog, actionTitle,
                 QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。\n\n"

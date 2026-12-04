@@ -245,10 +245,11 @@ def _ensure_nltk_data(venv_dir, bundled_nltk_dir=None):
             continue
         zip_path = nltk_root / subdir / f"{name}.zip"
         zip_path.parent.mkdir(parents=True, exist_ok=True)
-        urls = [
-            f"https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/{subdir}/{name}.zip",
-            f"https://ghfast.top/https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/{subdir}/{name}.zip",
-        ]
+        raw_url = f"https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/{subdir}/{name}.zip"
+        mirror_base = os.environ.get("AURAPET_GITHUB_MIRROR", "https://ghfast.top").strip().rstrip("/")
+        urls = [raw_url]
+        if mirror_base and mirror_base.lower() not in ("none", "off", "0"):
+            urls.append(f"{mirror_base}/{raw_url}")
         downloaded = False
         for url in urls:
             try:
