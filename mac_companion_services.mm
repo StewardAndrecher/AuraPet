@@ -15,14 +15,15 @@ void activateApplicationForWindow()
     if ([NSApp isActive]) {
         return;
     }
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [NSApp activateIgnoringOtherApps:YES];
     [[NSRunningApplication currentApplication]
         activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    }
 }
 
 NSWindow* nativeWindowForWidget(QWidget& widget)
@@ -102,15 +103,33 @@ void preparePopupWindow(QWidget& popup, bool makeKey)
     if (!win) {
         return;
     }
+    // Keep popup menus as non-activating panels on macOS so:
+    // 1) Opening the menu while AuraPet is inactive does not trigger an async
+    //    NSWorkspaceDidActivateApplicationNotification that causes Qt's Cocoa
+    //    popup monitor to immediately dismiss the menu.
+    // 2) The very first left-click on a menu item or embedded widget button is
+    //    delivered directly instead of being swallowed by AppKit app activation.
+    if ([win isKindOfClass:[NSPanel class]]) {
+        NSPanel* panel = static_cast<NSPanel*>(win);
+        if ([panel hidesOnDeactivate]) {
+            [panel setHidesOnDeactivate:NO];
+        }
+        const NSWindowStyleMask mask = [panel styleMask];
+        if ((mask & NSWindowStyleMaskNonactivatingPanel) == 0) {
+            [panel setStyleMask:(mask | NSWindowStyleMaskNonactivatingPanel)];
+        }
+        [panel setBecomesKeyOnlyIfNeeded:YES];
+    }
     [win setAcceptsMouseMovedEvents:YES];
     if ([win level] < NSPopUpMenuWindowLevel) {
         [win setLevel:NSPopUpMenuWindowLevel];
     }
     if (makeKey) {
-        activateApplicationForWindow();
         [win orderFrontRegardless];
-        [win makeKeyAndOrderFront:nil];
-        popup.activateWindow();
+        if ([NSApp isActive]) {
+            [win makeKeyAndOrderFront:nil];
+            popup.activateWindow();
+        }
         popup.raise();
     }
 }

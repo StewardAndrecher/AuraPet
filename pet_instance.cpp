@@ -214,17 +214,7 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 
     buildContextMenu();
     tether_.menuRequested = [this](QPoint position) {
-#ifdef Q_OS_MACOS
-        const bool needsActivation = !queryForegroundContext().selfAppActive;
-        activateAppForPopup(window_);
-        if (needsActivation) {
-            QTimer::singleShot(30, &window_, [this, position] {
-                contextMenu_.popup(position);
-                preparePopupWindow(contextMenu_);
-            });
-            return;
-        }
-#else
+#ifndef Q_OS_MACOS
         activateAppForPopup(window_);
 #endif
         contextMenu_.popup(position);
