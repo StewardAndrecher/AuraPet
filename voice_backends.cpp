@@ -8,6 +8,8 @@
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
@@ -618,6 +620,29 @@ LocalTtsInstallInfo detectLocalTtsInstallation(SpeechBackendId backend)
 PythonDiscoveryResult findSystemPython3(const QString& dataPath)
 {
     const QString effectiveDataPath = dataPath.isEmpty() ? SettingsStore::dataPath() : dataPath;
+    const QString envOverride = qEnvironmentVariable("AURAPET_TRAIN_PYTHON").trimmed();
+
+    static QMutex cacheMutex;
+    static QString cachedDataPath;
+    static QString cachedEnvOverride;
+    static PythonDiscoveryResult cachedResult;
+    {
+        QMutexLocker lock(&cacheMutex);
+        if (!cachedResult.executable.isEmpty()
+            && cachedDataPath == effectiveDataPath
+            && cachedEnvOverride == envOverride
+            && QFileInfo(cachedResult.executable).isFile()) {
+            return cachedResult;
+        }
+    }
+    auto cacheAndReturn = [&](const PythonDiscoveryResult& found) {
+        QMutexLocker lock(&cacheMutex);
+        cachedDataPath = effectiveDataPath;
+        cachedEnvOverride = envOverride;
+        cachedResult = found;
+        return found;
+    };
+
     const QDir root(effectiveDataPath);
 
     QStringList candidates;
@@ -628,7 +653,7 @@ PythonDiscoveryResult findSystemPython3(const QString& dataPath)
         }
     };
 
-    addCandidate(qEnvironmentVariable("AURAPET_TRAIN_PYTHON"));
+    addCandidate(envOverride);
 
 #ifdef Q_OS_WIN
     addCandidate(root.filePath(QStringLiteral("voice/runtime/python/python.exe")));
@@ -696,7 +721,7 @@ PythonDiscoveryResult findSystemPython3(const QString& dataPath)
     for (const QString& cand : std::as_const(candidates)) {
         PythonDiscoveryResult res;
         if (probePythonCandidate(cand, res)) {
-            return res;
+            return cacheAndReturn(res);
         }
     }
 
@@ -711,7 +736,7 @@ PythonDiscoveryResult findSystemPython3(const QString& dataPath)
         const QString resolved = resolveViaPyLauncher(launcher);
         PythonDiscoveryResult res;
         if (probePythonCandidate(resolved, res)) {
-            return res;
+            return cacheAndReturn(res);
         }
     }
 #else
@@ -732,7 +757,7 @@ PythonDiscoveryResult findSystemPython3(const QString& dataPath)
     for (const QString& cand : std::as_const(candidates)) {
         PythonDiscoveryResult res;
         if (probePythonCandidate(cand, res)) {
-            return res;
+            return cacheAndReturn(res);
         }
     }
 #endif

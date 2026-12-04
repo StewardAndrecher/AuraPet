@@ -279,6 +279,7 @@ if(BUILD_TESTING)
     endif()
     if(APPLE)
         target_sources(aurapet_regressions PRIVATE
+            mac_companion_services.mm
             chat_credentials.mm speech_audio.mm mac_window_layer.mm
             sequence_dialog.cpp template_dialog.cpp
             action_templates.cpp frame_sequence.mm import_preview.cpp background_removal.mm gif_background.mm)
@@ -287,11 +288,13 @@ if(BUILD_TESTING)
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         target_link_libraries(aurapet_regressions PRIVATE
             ${APPKIT_FRAMEWORK} ${VISION_FRAMEWORK} ${COREGRAPHICS_FRAMEWORK} ${COREVIDEO_FRAMEWORK} ${IMAGEIO_FRAMEWORK}
-            ${SECURITY_FRAMEWORK} ${AVFOUNDATION_FRAMEWORK})
+            ${SECURITY_FRAMEWORK} ${AVFOUNDATION_FRAMEWORK}
+            ${SERVICE_MANAGEMENT_FRAMEWORK} ${USER_NOTIFICATIONS_FRAMEWORK})
     else()
         target_sources(aurapet_regressions PRIVATE
             chat_credentials_win.cpp
             speech_audio_win.cpp
+            win_companion_services.cpp
         )
         if(WIN32)
             target_sources(aurapet_regressions PRIVATE

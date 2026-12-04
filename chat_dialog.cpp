@@ -1,6 +1,7 @@
 #include "chat_dialog.h"
 #include "chat_credentials.h"
 #include "chat_session.h"
+#include "mac_companion_services.h"
 #include "memory_dialog.h"
 #include "role_library.h"
 
@@ -71,7 +72,11 @@ void configureChat(QSettings& settings, QWidget* parent)
         } else if (settings.value(localKeySetting).toBool()) {
             secret->setPlaceholderText(QStringLiteral("已保存，留空继续使用"));
         } else {
+#ifdef Q_OS_MACOS
             secret->setPlaceholderText(QStringLiteral("旧版钥匙串密钥，可重新输入以保存到本机账户"));
+#else
+            secret->setPlaceholderText(QStringLiteral("已检测到旧版凭据，可重新输入以保存到本机账户"));
+#endif
         }
     };
     showKeyPlaceholder();
@@ -239,8 +244,6 @@ void showRoleChatHistory(ChatSession& chat, RoleLibrary& library, QSettings& set
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 }

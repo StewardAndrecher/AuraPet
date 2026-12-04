@@ -170,14 +170,18 @@ void PetAnimationPlayer::load(QByteArray sourceBytes, const QPixmap& firstFrame,
     // Seed frame 0 immediately so paintEvent never shows a blank frame while background decoding runs
     if (!firstFrame_.isNull()) {
         FrameSlot slot;
-        const QImage firstImg = firstFrame_.toImage();
-        QImage scaled = scaleFrameForDisplay(firstImg, targetPixels_, rawFirstSize_, keepAspectRatio_);
-        if (!scaled.isNull()) {
-            slot.image = scaled;
-            slot.pixmap = QPixmap::fromImage(scaled, Qt::NoFormatConversion);
-            slot.pixmap.setDevicePixelRatio(dpr_);
-        } else {
+        if (firstFrame_.size() == targetPixels_ && qFuzzyCompare(firstFrame_.devicePixelRatio(), dpr_)) {
             slot.pixmap = firstFrame_;
+        } else {
+            const QImage firstImg = firstFrame_.toImage();
+            QImage scaled = scaleFrameForDisplay(firstImg, targetPixels_, rawFirstSize_, keepAspectRatio_);
+            if (!scaled.isNull()) {
+                slot.image = scaled;
+                slot.pixmap = QPixmap::fromImage(scaled, Qt::NoFormatConversion);
+                slot.pixmap.setDevicePixelRatio(dpr_);
+            } else {
+                slot.pixmap = firstFrame_;
+            }
         }
         slot.delayMs = 80;
         frames_.append(std::move(slot));

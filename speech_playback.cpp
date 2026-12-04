@@ -1,5 +1,6 @@
 #include "speech_playback.h"
 #include "app_diagnostics.h"
+#include "mac_companion_services.h"
 #include "role_package.h"
 #include "speech_text.h"
 #include "voice_service_dialog.h"
@@ -484,9 +485,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
     Q_UNUSED(parent);
     static QPointer<QDialog> activeVoiceDialog;
     if (activeVoiceDialog) {
-        activeVoiceDialog->show();
-        activeVoiceDialog->raise();
-        activeVoiceDialog->activateWindow();
+        presentDialogWindow(*activeVoiceDialog);
         return;
     }
     QDialog dialog(nullptr);
@@ -681,9 +680,7 @@ void SpeechPlayback::configure(QWidget& parent, const QString& roleId)
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 }
 

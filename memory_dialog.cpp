@@ -1,4 +1,5 @@
 #include "memory_dialog.h"
+#include "mac_companion_services.h"
 #include "role_library.h"
 
 #include <QDateTime>
@@ -11,6 +12,7 @@
 #include <QPushButton>
 #include <QTabWidget>
 #include <QTextCursor>
+#include <QTimer>
 #include <QVBoxLayout>
 
 bool showRoleMemory(RoleLibrary& library, const QString& roleId, const QString& roleName, QWidget* parent)
@@ -117,5 +119,6 @@ bool showRoleMemory(RoleLibrary& library, const QString& roleId, const QString& 
     QObject::connect(organize, &QPushButton::clicked, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     refresh();
+    QTimer::singleShot(0, &dialog, [&dialog] { presentDialogWindow(dialog); });
     return dialog.exec() == QDialog::Accepted;
 }

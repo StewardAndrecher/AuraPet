@@ -2,6 +2,7 @@
 #include "background_task.h"
 #include "chat_credentials.h"
 #include "chat_session.h"
+#include "mac_companion_services.h"
 #include "role_card_editor.h"
 #include "role_library.h"
 #include "role_package.h"
@@ -191,7 +192,11 @@ bool configureCloudAsrDialog(QWidget& parent, QSettings& settings, AsrConfig& cf
     auto* customKey = new QLineEdit(&dialog);
     customKey->setEchoMode(QLineEdit::Password);
     customKey->setPlaceholderText(existingCustomKey.isEmpty()
+#ifdef Q_OS_MACOS
         ? QStringLiteral("填写转写服务 API Key（安全存入系统钥匙串）")
+#else
+        ? QStringLiteral("填写转写服务 API Key（安全存入本机账户私有存储）")
+#endif
         : QStringLiteral("已保存密钥（留空保持不变）"));
     layout->addRow(QStringLiteral("独立 API Key"), customKey);
 
@@ -766,9 +771,7 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     Q_UNUSED(parent);
     static QPointer<QDialog> activeRoleCard;
     if (activeRoleCard) {
-        activeRoleCard->show();
-        activeRoleCard->raise();
-        activeRoleCard->activateWindow();
+        presentDialogWindow(*activeRoleCard);
         return;
     }
     SettingsStore storedSettings;
@@ -1196,6 +1199,23 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
             }
         });
 
+    const auto ensurePythonReady = [&](const QString& warnTitle) -> bool {
+        const QFileInfo dbInfo(library.databasePath());
+        const QString dataDir = dbInfo.isFile() ? dbInfo.absolutePath() : SettingsStore::dataPath();
+        auto probed = waitForBackground<PythonDiscoveryResult>(
+            dialog, QStringLiteral("正在检测本机 Python 环境…"),
+            [dataDir](QPromise<PythonDiscoveryResult>&) { return findSystemPython3(dataDir); });
+        if (!probed) {
+            return false;
+        }
+        if (probed->executable.isEmpty()) {
+            QMessageBox::warning(&dialog, warnTitle,
+                QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。安装完成后无需重启 AuraPet，直接重试即可。"));
+            return false;
+        }
+        return true;
+    };
+
     QObject::connect(asrInstallBtn, &QPushButton::clicked, &dialog, [&] {
         if (training.installingAsr()) {
             training.cancelAsrInstall();
@@ -1203,6 +1223,9 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
         }
         asrConfig.engine = static_cast<AsrEngine>(enginePicker->currentData().toInt());
         saveAsrConfig(settings, asrConfig);
+        if (!ensurePythonReady(QStringLiteral("无法安装台词识别引擎"))) {
+            return;
+        }
         QString failure;
         if (training.startAsrInstall(selectedRole(), asrConfig, failure)) {
             showLog->setChecked(true);
@@ -1250,6 +1273,9 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
                 }
             }
         }
+        if (!ensurePythonReady(QStringLiteral("无法启动自动识别"))) {
+            return;
+        }
         QString failure;
         if (training.startTranscription(roleId, asrConfig, apiUrl, apiKey, failure)) {
             showLog->setChecked(true);
@@ -1289,6 +1315,9 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
         QString failure;
         trainingBackend = static_cast<TrainingBackendId>(trainEnginePicker->currentData().toInt());
         saveTrainingBackend(settings, trainingBackend);
+        if (!ensurePythonReady(QStringLiteral("无法训练"))) {
+            return;
+        }
         if (training.start(selectedRole(), trainingBackend, gsvTrainCfg, failure)) {
             showLog->setChecked(true);
         } else {
@@ -1374,8 +1403,6 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 }

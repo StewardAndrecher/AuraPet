@@ -1,6 +1,7 @@
 #include "role_library_dialog.h"
 #include "action_editor.h"
 #include "background_task.h"
+#include "mac_companion_services.h"
 #include "pet_animation_player.h"
 #include "pet_asset.h"
 #include "role_actions.h"
@@ -103,42 +104,49 @@ QColor opaqueSurfaceColor(const QWidget& widget)
 
 QPointer<QDialog> gActiveRoleLibraryDialog;
 
-void bringDialogReliablyToFront(QDialog& dialog)
+struct PreScaledRoleThumb {
+    QImage scaledFirstFrame; // Already scaled to pixelFit & ARGB32_Premultiplied on worker thread
+    QSize logicalSize;
+    QByteArray gifSource;    // Populated only for animated GIFs to keep memory footprint minimal
+    qreal dpr = 1.0;
+};
+
+constexpr int maxCachedRoleThumbs = 64;
+QHash<QString, PreScaledRoleThumb> gRoleThumbCache;
+
+QString thumbCacheKey(const QString& dbPath, const QString& roleId, qreal dpr)
 {
-    if (dialog.isMinimized()) {
-        dialog.showNormal();
-    } else if (!dialog.isVisible()) {
-        dialog.show();
-    }
-    dialog.raise();
-    dialog.activateWindow();
-#ifdef Q_OS_WIN
-    if (QGuiApplication::platformName() == QLatin1String("windows")
-        && dialog.testAttribute(Qt::WA_WState_Created)) {
-        const WId wid = dialog.internalWinId();
-        HWND hwnd = wid ? reinterpret_cast<HWND>(wid) : nullptr;
-        if (hwnd && IsWindow(hwnd)) {
-            if (IsIconic(hwnd)) {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-            // Brief topmost pulse guarantees the dialog clears any frameless topmost pet or
-            // foreground lock left over from a closing context menu, without keeping it topmost.
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            SetForegroundWindow(hwnd);
+    return dbPath + u'|' + roleId + u'|' + QString::number(qRound(dpr * 100));
+}
+
+void invalidateRoleThumbCache(const QString& dbPath, const QString& roleId)
+{
+    const QString prefix = dbPath + u'|' + roleId + u'|';
+    for (auto it = gRoleThumbCache.begin(); it != gRoleThumbCache.end();) {
+        if (it.key().startsWith(prefix)) {
+            it = gRoleThumbCache.erase(it);
+        } else {
+            ++it;
         }
     }
-#endif
+}
+
+void bringDialogReliablyToFront(QDialog& dialog)
+{
+    presentDialogWindow(dialog);
+}
+
+int galleryDecodeConcurrency()
+{
+    return qBound(2, QThread::idealThreadCount() / 2, 4);
 }
 
 QThreadPool* galleryDecodePool()
 {
     static QThreadPool* pool = [] {
         auto* instance = new QThreadPool;
-        // Keep gallery thumbnail hydration single-threaded at low priority so active desktop pet
-        // GIF playback and user interactions never compete for CPU cores.
-        instance->setMaxThreadCount(1);
-        instance->setThreadPriority(QThread::LowPriority);
+        instance->setMaxThreadCount(galleryDecodeConcurrency());
+        instance->setThreadPriority(QThread::NormalPriority);
         instance->setExpiryTimeout(15000);
         return instance;
     }();
@@ -298,7 +306,7 @@ public:
         requestCleanRepaint();
     }
 
-    void setPreparedAsset(std::optional<PreparedPetAsset> prepared)
+    void setPreScaledThumb(std::optional<PreScaledRoleThumb> thumb)
     {
         player_.clear();
         firstFrame_ = {};
@@ -308,25 +316,23 @@ public:
         loading_ = false;
         playerStarted_ = false;
 
-        if (prepared && !prepared->firstFrame.isNull()) {
+        if (thumb && !thumb->scaledFirstFrame.isNull()) {
             const QRect stage = rect().adjusted(8, 22, -8, -4);
-            const QSize logical = prepared->firstFrame.size().expandedTo(QSize(1, 1));
+            const QSize logical = thumb->logicalSize.expandedTo(QSize(1, 1));
             const QSize fit = logical.scaled(stage.size(), Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
             targetRect_ = QRect(stage.x() + (stage.width() - fit.width()) / 2,
                                 stage.y() + (stage.height() - fit.height()) / 2,
                                 fit.width(), fit.height());
-            const qreal dpr = qMax(1.0, devicePixelRatioF());
-            const QSize pixelFit = (QSizeF(fit) * dpr).toSize().expandedTo(QSize(1, 1));
+            const qreal dpr = qMax(1.0, thumb->dpr);
+            const QSize pixelFit = thumb->scaledFirstFrame.size().expandedTo(QSize(1, 1));
 
-            QImage scaledFirst = prepared->firstFrame.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            if (scaledFirst.format() != QImage::Format_ARGB32_Premultiplied) {
-                scaledFirst = scaledFirst.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-            }
-            firstFrame_ = QPixmap::fromImage(scaledFirst, Qt::NoFormatConversion);
+            firstFrame_ = QPixmap::fromImage(thumb->scaledFirstFrame, Qt::NoFormatConversion);
             firstFrame_.setDevicePixelRatio(dpr);
 
-            player_.load(std::move(prepared->source), firstFrame_, pixelFit, dpr, true, true);
-            animated_ = player_.isAnimated();
+            if (!thumb->gifSource.isEmpty()) {
+                player_.load(thumb->gifSource, firstFrame_, pixelFit, dpr, true, true);
+                animated_ = player_.isAnimated();
+            }
             if (animated_) {
                 if (isVisible() && inViewport_) {
                     startOrResume();
@@ -659,9 +665,9 @@ public:
         setToolTip(name + QStringLiteral("\n点击卡片展示或收起桌宠 · 右下角「⋯」管理独立角色卡与动作"));
     }
 
-    void reloadAsset(std::optional<PreparedPetAsset> prepared)
+    void reloadThumb(std::optional<PreScaledRoleThumb> thumb)
     {
-        stage_->setPreparedAsset(std::move(prepared));
+        stage_->setPreScaledThumb(std::move(thumb));
         setProperty("animatedGif", stage_->isAnimated());
         setProperty("assetLoaded", true);
     }
@@ -1205,10 +1211,11 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
     int loadGeneration = 0;
     QQueue<QPointer<RoleTileWidget>> hydrationQueue;
     int activeDecoders = 0;
+    const int maxDecoders = galleryDecodeConcurrency();
     std::function<void()> pumpHydration;
 
     pumpHydration = [&] {
-        while (activeDecoders < 1 && !hydrationQueue.isEmpty()) {
+        while (activeDecoders < maxDecoders && !hydrationQueue.isEmpty()) {
             QPointer<RoleTileWidget> tile = hydrationQueue.dequeue();
             if (!tile) {
                 continue;
@@ -1216,6 +1223,13 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
             const int expectedGen = loadGeneration;
             const QString id = tile->roleId();
             const QString dbPath = library.databasePath();
+            const qreal dpr = qMax(1.0, dialog.devicePixelRatioF());
+            const QString cacheKey = thumbCacheKey(dbPath, id, dpr);
+            if (const auto cached = gRoleThumbCache.constFind(cacheKey); cached != gRoleThumbCache.constEnd()) {
+                tile->reloadThumb(cached.value());
+                syncViewportPlayback();
+                continue;
+            }
             const bool isBuiltIn = (id == RoleLibrary::builtInId());
             const QString fallbackBuiltIn = context.builtInAsset;
             const bool canReadOffThread = !dbPath.isEmpty() && dbPath != QLatin1String(":memory:");
@@ -1234,29 +1248,35 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                     }
                 }
                 if (memoryBytes.isEmpty() && memoryBuiltInFile.isEmpty()) {
-                    tile->reloadAsset(std::nullopt);
+                    tile->reloadThumb(std::nullopt);
                     continue;
                 }
             }
 
             ++activeDecoders;
-            auto* watcher = new QFutureWatcher<std::optional<PreparedPetAsset>>(&dialog);
-            QObject::connect(watcher, &QFutureWatcher<std::optional<PreparedPetAsset>>::finished, &dialog,
-                [&, watcher, tile, expectedGen] {
+            auto* watcher = new QFutureWatcher<std::optional<PreScaledRoleThumb>>(&dialog);
+            QObject::connect(watcher, &QFutureWatcher<std::optional<PreScaledRoleThumb>>::finished, &dialog,
+                [&, watcher, tile, expectedGen, cacheKey, canReadOffThread] {
                     --activeDecoders;
                     if (expectedGen == loadGeneration && tile && !watcher->isCanceled()
                         && watcher->future().resultCount() > 0) {
-                        tile->reloadAsset(watcher->result());
+                        auto result = watcher->result();
+                        if (canReadOffThread && result && !result->scaledFirstFrame.isNull()) {
+                            if (gRoleThumbCache.size() >= maxCachedRoleThumbs) {
+                                gRoleThumbCache.clear();
+                            }
+                            gRoleThumbCache.insert(cacheKey, *result);
+                        }
+                        tile->reloadThumb(std::move(result));
                         syncViewportPlayback();
                     }
                     watcher->deleteLater();
-                    // Pace tile hydration gently so desktop pet GIF playback never drops frames
-                    QTimer::singleShot(16, &dialog, pumpHydration);
+                    pumpHydration();
                 });
 
             watcher->setFuture(QtConcurrent::run(galleryDecodePool(),
-                [dbPath, id, canReadOffThread, sourceBytes = std::move(memoryBytes),
-                 builtInFile = std::move(memoryBuiltInFile), fallbackBuiltIn, isBuiltIn]() mutable -> std::optional<PreparedPetAsset> {
+                [dbPath, id, dpr, canReadOffThread, sourceBytes = std::move(memoryBytes),
+                 builtInFile = std::move(memoryBuiltInFile), fallbackBuiltIn, isBuiltIn]() mutable -> std::optional<PreScaledRoleThumb> {
                     if (canReadOffThread) {
                         QString readErr;
                         RoleLibrary ro;
@@ -1273,16 +1293,34 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                         }
                     }
                     QString decodeErr;
+                    std::optional<PreparedPetAsset> decoded;
                     if (!sourceBytes.isEmpty()) {
-                        auto decoded = decodePetPixels(std::move(sourceBytes), decodeErr);
-                        if (decoded || !isBuiltIn) {
-                            return decoded;
-                        }
+                        decoded = decodePetPixels(std::move(sourceBytes), decodeErr);
                     }
-                    if (!builtInFile.isEmpty() || isBuiltIn) {
-                        return loadPetPixels(builtInFile.isEmpty() ? fallbackBuiltIn : builtInFile, decodeErr);
+                    if (!decoded && (!builtInFile.isEmpty() || isBuiltIn)) {
+                        decoded = loadPetPixels(builtInFile.isEmpty() ? fallbackBuiltIn : builtInFile, decodeErr);
                     }
-                    return std::nullopt;
+                    if (!decoded || decoded->firstFrame.isNull()) {
+                        return std::nullopt;
+                    }
+                    // Perform thumbnail scaling and pixel format conversion off the main thread
+                    const QSize stageSize(174 - 16, 150 - 26);
+                    const QSize logical = decoded->firstFrame.size().expandedTo(QSize(1, 1));
+                    const QSize fit = logical.scaled(stageSize, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+                    const QSize pixelFit = (QSizeF(fit) * dpr).toSize().expandedTo(QSize(1, 1));
+                    QImage scaled = decoded->firstFrame.scaled(pixelFit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    if (scaled.format() != QImage::Format_ARGB32_Premultiplied) {
+                        scaled = scaled.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+                    }
+                    PreScaledRoleThumb thumb;
+                    thumb.scaledFirstFrame = std::move(scaled);
+                    thumb.logicalSize = logical;
+                    thumb.dpr = dpr;
+                    if (decoded->source.size() >= 14
+                        && (decoded->source.startsWith("GIF87a") || decoded->source.startsWith("GIF89a"))) {
+                        thumb.gifSource = std::move(decoded->source);
+                    }
+                    return thumb;
                 }));
         }
     };
@@ -1459,6 +1497,7 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                 auto* actionsAct = menu.addAction(QStringLiteral("配置角色动作…"));
                 QObject::connect(actionsAct, &QAction::triggered, &dialog, [&, tile, id] {
                     if (editRoleActions(library, id, context.builtInAsset, &dialog)) {
+                        invalidateRoleThumbCache(library.databasePath(), id);
                         if (tile) {
                             hydrationQueue.enqueue(tile);
                             pumpHydration();
@@ -1526,6 +1565,7 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
                         QMessageBox::warning(&dialog, QStringLiteral("无法删除"), removeErr);
                         return;
                     }
+                    invalidateRoleThumbCache(library.databasePath(), id);
                     choice.removed.append(id);
                     const bool wasActive = choice.activeRoles.removeAll(id) > 0;
                     if (preferredPrimary == id) {
@@ -1549,7 +1589,19 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
         canvas->relayoutForWidth(scroll->viewport()->width());
         canvas->setTiles(std::move(tiles));
         syncTileStates();
+        const QRect viewportBox(QPoint(0, scroll->verticalScrollBar()->value()),
+                                scroll->viewport()->size());
+        const QRect activeZone = viewportBox.adjusted(0, -90, 0, 90);
+        QList<RoleTileWidget*> deferredTiles;
         for (auto* tile : canvas->tiles()) {
+            const bool visible = activeZone.isEmpty() || activeZone.intersects(tile->geometry());
+            if (visible) {
+                hydrationQueue.enqueue(tile);
+            } else {
+                deferredTiles.append(tile);
+            }
+        }
+        for (auto* tile : deferredTiles) {
             hydrationQueue.enqueue(tile);
         }
         QTimer::singleShot(0, &dialog, [&] {
@@ -1597,28 +1649,22 @@ RoleLibraryChoice manageRoles(RoleLibrary& library, const RoleLibraryContext& co
         }
     };
 
-    if (!rebuildGrid()) {
-        return choice;
-    }
-
-    QTimer::singleShot(0, &dialog, [&] {
-        canvas->relayoutForWidth(scroll->viewport()->width());
-    });
-
+    statusLabel->setText(QStringLiteral("正在加载角色…"));
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
+    // Show the window shell immediately before querying SQLite and building cards
     bringDialogReliablyToFront(dialog);
-    QTimer::singleShot(40, &dialog, [&dialog] {
-        if (dialog.isVisible() && !dialog.isActiveWindow()) {
-            bringDialogReliablyToFront(dialog);
+    QTimer::singleShot(0, &dialog, [&] {
+        canvas->relayoutForWidth(scroll->viewport()->width());
+        if (!rebuildGrid()) {
+            dialog.reject();
         }
     });
     loop.exec();
     gActiveRoleLibraryDialog = nullptr;
     ++loadGeneration;
     hydrationQueue.clear();
-    galleryDecodePool()->waitForDone(500);
     return choice;
 }
 

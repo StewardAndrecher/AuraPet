@@ -183,6 +183,7 @@ void PetMenuController::populateAppSettingsMenu(QMenu& settingsMenu, QWidget* di
     });
     settingsMenu.addSeparator();
 
+#ifdef Q_OS_MACOS
     auto* transitHeader = settingsMenu.addAction(QStringLiteral("跨桌面进入动作"));
     transitHeader->setEnabled(false);
 
@@ -214,6 +215,7 @@ void PetMenuController::populateAppSettingsMenu(QMenu& settingsMenu, QWidget* di
         }
     });
     settingsMenu.addSeparator();
+#endif
 
     const QPointer<QWidget> anchor(dialogParent);
     auto* loginItem = settingsMenu.addAction(QCoreApplication::translate("DesktopMenu", "登录时启动 AuraPet"));
@@ -326,6 +328,7 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
 
     auto* displayMenu = target.addMenu(menuGlyphIcon(MenuGlyph::Appearance), QStringLiteral("屏幕与布局"));
     displayMenu->setToolTipsVisible(true);
+#ifdef Q_OS_MACOS
     auto* globalFollowSpace = displayMenu->addAction(QStringLiteral("跟随切换桌面"));
     globalFollowSpace->setCheckable(true);
     globalFollowSpace->setToolTip(QStringLiteral("开启后切换桌面空间时，桌宠从相邻一侧跃入新桌面并停留在桌面之间较近的一端"));
@@ -334,6 +337,7 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
     });
 
     displayMenu->addSeparator();
+#endif
     auto* layerHeader = displayMenu->addAction(QStringLiteral("全部桌宠窗口层级"));
     layerHeader->setEnabled(false);
     auto* globalLayerGroup = new QActionGroup(displayMenu);
@@ -378,12 +382,18 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
         displayPolicies->addAction(act);
     }
     connect(&target, &QMenu::aboutToShow, this,
-            [this, currentDisplay, primaryDisplay, globalFollowSpace, globalTopLayer, globalNormalLayer, globalSecondLayer] {
+            [this, currentDisplay, primaryDisplay,
+#ifdef Q_OS_MACOS
+             globalFollowSpace,
+#endif
+             globalTopLayer, globalNormalLayer, globalSecondLayer] {
         const bool primary = manager_.stored().primaryScreenOnly();
         primaryDisplay->setChecked(primary);
         currentDisplay->setChecked(!primary);
+#ifdef Q_OS_MACOS
         QSignalBlocker b1(globalFollowSpace);
         globalFollowSpace->setChecked(manager_.allFollowSpaces());
+#endif
         const auto mode = manager_.uniformLayerMode();
         QSignalBlocker b2(globalTopLayer);
         QSignalBlocker b3(globalNormalLayer);
@@ -420,19 +430,34 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
     target.addSeparator();
 
     auto* assetsMenu = target.addMenu(menuGlyphIcon(MenuGlyph::ImportBackup), QStringLiteral("导入与备份"));
+#ifdef Q_OS_MACOS
     connect(assetsMenu->addAction(QStringLiteral("导入图片或动图（智能抠图）…")),
-            &QAction::triggered, this, [this] { manager_.pickAndImportAsset(true); });
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.pickAndImportAsset(true); });
+            });
+#else
+    connect(assetsMenu->addAction(QStringLiteral("导入图片或动图…")),
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.pickAndImportAsset(false); });
+            });
+#endif
     connect(assetsMenu->addAction(QStringLiteral("原样导入并播放…")),
-            &QAction::triggered, this, [this] { manager_.pickAndImportAsset(false); });
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.pickAndImportAsset(false); });
+            });
     assetsMenu->addSeparator();
     connect(assetsMenu->addAction(QStringLiteral("备份本地角色库…")),
-            &QAction::triggered, this, [this] { manager_.backupLibrary(); });
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.backupLibrary(); });
+            });
 
     connect(assetsMenu->addAction(QStringLiteral("本地语音服务（TTS）…")),
             &QAction::triggered, this, [this] {
-                if (!manager_.pets().empty()) {
-                    showVoiceService(manager_.pets().front()->window());
-                }
+                QTimer::singleShot(0, &manager_, [this] {
+                    if (!manager_.pets().empty()) {
+                        showVoiceService(manager_.pets().front()->window());
+                    }
+                });
             });
 
     auto* appSettingsAction = target.addAction(menuGlyphIcon(MenuGlyph::Settings), QStringLiteral("偏好设置…"));

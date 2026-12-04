@@ -17,4 +17,5 @@ struct ForegroundContext {
 
 void activateAppForPopup(QWidget& owner);
 void preparePopupWindow(QWidget& popup, bool makeKey = true);
+void presentDialogWindow(QWidget& dialog);
 ForegroundContext queryForegroundContext();

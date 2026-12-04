@@ -1423,15 +1423,17 @@ bool MacWindowLayerCoordinator::eventFilter(QObject* watched, QEvent* event)
             QPointer<MacWindowLayerCoordinator> guardedSelf(this);
             QTimer::singleShot(0, dlg, [guardedDlg, guardedSelf] {
                 if (guardedDlg && guardedDlg->isVisible()) {
-                    if (@available(macOS 14.0, *)) {
-                        [NSApp activate];
-                    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    [NSApp activateIgnoringOtherApps:YES];
                     [[NSRunningApplication currentApplication]
                         activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
+                    if (@available(macOS 14.0, *)) {
+                        [NSApp activate];
+                    }
                     if (NSWindow* dlgWin = nativeWindowFor(*guardedDlg)) {
+                        [dlgWin orderFrontRegardless];
                         [dlgWin makeKeyAndOrderFront:nil];
                     }
                     guardedDlg->raise();

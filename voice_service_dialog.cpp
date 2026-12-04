@@ -1,4 +1,6 @@
 #include "voice_service_dialog.h"
+#include "background_task.h"
+#include "mac_companion_services.h"
 #include "settings_store.h"
 #include "speech_playback.h"
 #include "voice_backends.h"
@@ -143,9 +145,7 @@ void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& se
     static QHash<int, QPointer<QDialog>> activeDialogs;
     const int backendKey = static_cast<int>(backend);
     if (auto existing = activeDialogs.value(backendKey)) {
-        existing->show();
-        existing->raise();
-        existing->activateWindow();
+        presentDialogWindow(*existing);
         return;
     }
 
@@ -361,7 +361,13 @@ void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& se
     });
 
     const auto resolveRuntimeOrWarn = [&](const QString& actionTitle, QString& outPython, QString& outScript) -> bool {
-        const PythonDiscoveryResult pyRes = findSystemPython3();
+        auto probed = waitForBackground<PythonDiscoveryResult>(
+            dialog, QStringLiteral("正在检测本机 Python 环境…"),
+            [](QPromise<PythonDiscoveryResult>&) { return findSystemPython3(); });
+        if (!probed) {
+            return false;
+        }
+        const PythonDiscoveryResult pyRes = *probed;
         if (pyRes.executable.isEmpty()) {
             QMessageBox::warning(&dialog, actionTitle,
                 QStringLiteral("未检测到可用的 Python 3（需要 3.10 及以上版本）。\n\n"
@@ -476,9 +482,7 @@ void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& se
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 
     serverState.onLogChunk = nullptr;

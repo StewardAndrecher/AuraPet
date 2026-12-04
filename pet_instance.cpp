@@ -214,7 +214,9 @@ PetInstance::PetInstance(DesktopPetManager& manager, const QString& roleId)
 
     buildContextMenu();
     tether_.menuRequested = [this](QPoint position) {
+#ifndef Q_OS_MACOS
         activateAppForPopup(window_);
+#endif
         contextMenu_.popup(position);
         preparePopupWindow(contextMenu_);
     };
@@ -312,7 +314,12 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
     syncChatFeedbackPreferences();
     chat_.setRole(roleId_, true, roleName_);
     voice_.setPackagedVoices(roleId_, share.voices, share.card.value(QStringLiteral("voice")).toObject());
-    extractPackagedVoiceRefsAsync(share.voices);
+    if (!share.voices.isEmpty()) {
+        const QJsonObject voicesCopy = share.voices;
+        QTimer::singleShot(1500, this, [this, voicesCopy] {
+            extractPackagedVoiceRefsAsync(voicesCopy);
+        });
+    }
 
     activityMeter_.setAsset(*asset);
     window_.setVisualSizeNormalization(manager_.normalizeVisualSize(), manager_.targetVisualSizePx());
@@ -1550,17 +1557,25 @@ void PetInstance::buildContextMenu()
     assignMenuGlyph(dialogueMenu->menuAction(), MenuGlyph::Dialogue);
     auto* roleCard = dialogueMenu->addAction(QStringLiteral("角色卡与音色训练…"));
     roleCard->setObjectName(QStringLiteral("showRoleCard"));
-    connect(roleCard, &QAction::triggered, &window_, [this] { openRoleCardDialog(); });
+    connect(roleCard, &QAction::triggered, &window_, [this] {
+        QTimer::singleShot(0, &window_, [this] { openRoleCardDialog(); });
+    });
     connect(dialogueMenu->addAction(QStringLiteral("聊天记录与记忆…")),
-            &QAction::triggered, &window_, [this] { openChatHistory(); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &window_, [this] { openChatHistory(); });
+            });
     dialogueMenu->addSeparator();
     connect(dialogueMenu->addAction(QStringLiteral("回复语音设置…")),
-            &QAction::triggered, &window_, [this] { configureVoice(); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &window_, [this] { configureVoice(); });
+            });
     voiceTestAction_ = dialogueMenu->addAction(QStringLiteral("试听当前发音"));
     voiceTestAction_->setObjectName(QStringLiteral("testReplyVoice"));
     connect(voiceTestAction_, &QAction::triggered, &window_, [this] { testVoice(); });
     connect(dialogueMenu->addAction(QStringLiteral("本地语音服务（TTS）…")),
-            &QAction::triggered, &window_, [this] { showVoiceService(window_); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &window_, [this] { showVoiceService(window_); });
+            });
 
     auto* actionsMenu = contextMenu_.addMenu(QStringLiteral("动作与姿态"));
     assignMenuGlyph(actionsMenu->menuAction(), MenuGlyph::Actions);
@@ -1593,7 +1608,9 @@ void PetInstance::buildContextMenu()
     });
     actionsMenu->addSeparator();
     connect(actionsMenu->addAction(QStringLiteral("配置角色动作…")),
-            &QAction::triggered, &window_, [this] { openActionsDialog(); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &window_, [this] { openActionsDialog(); });
+            });
 
     auto* companionSub = addCompanionMenu(contextMenu_, window_, manager_.focus());
     assignMenuGlyph(companionSub->menuAction(), MenuGlyph::Companion);
@@ -1663,13 +1680,28 @@ void PetInstance::buildContextMenu()
     // 3. Assets, Preferences & Visibility
     auto* assetsMenu = contextMenu_.addMenu(QStringLiteral("导入与备份"));
     assignMenuGlyph(assetsMenu->menuAction(), MenuGlyph::ImportBackup);
+#ifdef Q_OS_MACOS
     connect(assetsMenu->addAction(QStringLiteral("导入图片或动图（智能抠图）…")),
-            &QAction::triggered, &window_, [this] { manager_.pickAndImportAsset(true); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &manager_, [mgr = &manager_] { mgr->pickAndImportAsset(true); });
+            });
+#else
+    connect(assetsMenu->addAction(QStringLiteral("导入图片或动图…")),
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &manager_, [mgr = &manager_] { mgr->pickAndImportAsset(false); });
+            });
+#endif
     connect(assetsMenu->addAction(QStringLiteral("原样导入并播放…")),
-            &QAction::triggered, &window_, [this] { manager_.pickAndImportAsset(false); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &manager_, [mgr = &manager_] { mgr->pickAndImportAsset(false); });
+            });
     assetsMenu->addSeparator();
     connect(assetsMenu->addAction(QStringLiteral("备份本地角色库…")),
-            &QAction::triggered, &window_, [this] { manager_.backupLibrary(&window_); });
+            &QAction::triggered, &window_, [this] {
+                QTimer::singleShot(0, &manager_, [mgr = &manager_, win = QPointer<QWidget>(&window_)] {
+                    mgr->backupLibrary(win.data());
+                });
+            });
 
     auto* appSettingsAction = contextMenu_.addAction(QStringLiteral("偏好设置…"));
     assignMenuGlyph(appSettingsAction, MenuGlyph::Settings);
@@ -1740,13 +1772,21 @@ void PetInstance::populateSubmenu(QMenu& sub)
     connect(actionsSub->addAction(QStringLiteral("播放困倦")), &QAction::triggered, &window_, [this] { playRoleAction(ActionSlot::Sleepy, true); });
     connect(actionsSub->addAction(QStringLiteral("回到待机")), &QAction::triggered, &window_, &PetWindow::returnToIdle);
     actionsSub->addSeparator();
-    connect(actionsSub->addAction(QStringLiteral("配置角色动作…")), &QAction::triggered, &window_, [this] { openActionsDialog(); });
+    connect(actionsSub->addAction(QStringLiteral("配置角色动作…")), &QAction::triggered, &window_, [this] {
+        QTimer::singleShot(0, &window_, [this] { openActionsDialog(); });
+    });
 
     auto* dialogueSub = sub.addMenu(QStringLiteral("对话与语音"));
-    connect(dialogueSub->addAction(QStringLiteral("角色卡与音色训练…")), &QAction::triggered, &window_, [this] { openRoleCardDialog(); });
-    connect(dialogueSub->addAction(QStringLiteral("聊天记录与记忆…")), &QAction::triggered, &window_, [this] { openChatHistory(); });
+    connect(dialogueSub->addAction(QStringLiteral("角色卡与音色训练…")), &QAction::triggered, &window_, [this] {
+        QTimer::singleShot(0, &window_, [this] { openRoleCardDialog(); });
+    });
+    connect(dialogueSub->addAction(QStringLiteral("聊天记录与记忆…")), &QAction::triggered, &window_, [this] {
+        QTimer::singleShot(0, &window_, [this] { openChatHistory(); });
+    });
     dialogueSub->addSeparator();
-    connect(dialogueSub->addAction(QStringLiteral("回复语音设置…")), &QAction::triggered, &window_, [this] { configureVoice(); });
+    connect(dialogueSub->addAction(QStringLiteral("回复语音设置…")), &QAction::triggered, &window_, [this] {
+        QTimer::singleShot(0, &window_, [this] { configureVoice(); });
+    });
     auto* testAct = dialogueSub->addAction(QStringLiteral("试听当前发音"));
     testAct->setEnabled(window_.isVisible() && voice_.available());
     connect(testAct, &QAction::triggered, &window_, [this] { testVoice(); });
@@ -1757,11 +1797,13 @@ void PetInstance::populateSubmenu(QMenu& sub)
     roamAct->setChecked(roaming());
     connect(roamAct, &QAction::toggled, &window_, [this](bool on) { setRoaming(on); });
 
+#ifdef Q_OS_MACOS
     auto* followAct = sub.addAction(QStringLiteral("跟随切换桌面"));
     followAct->setCheckable(true);
     followAct->setChecked(followAllSpaces_);
     followAct->setToolTip(QStringLiteral("切换桌面时从较近一侧跃入新桌面并停靠在近端"));
     connect(followAct, &QAction::toggled, &window_, [this](bool on) { setFollowAllSpaces(on); });
+#endif
 
     auto* layerSub = sub.addMenu(QStringLiteral("窗口浮现层级"));
     auto* subLayerGroup = new QActionGroup(layerSub);

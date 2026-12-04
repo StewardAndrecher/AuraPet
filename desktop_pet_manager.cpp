@@ -456,9 +456,7 @@ void DesktopPetManager::openPreferencesDialog(QWidget* parent, int initialPage)
     Q_UNUSED(parent);
     if (preferencesDialog_) {
         preferencesDialog_->selectPage(initialPage);
-        preferencesDialog_->show();
-        preferencesDialog_->raise();
-        preferencesDialog_->activateWindow();
+        presentDialogWindow(*preferencesDialog_);
         return;
     }
     const HotkeyPreferencesBridge bridge = hotkeyBridge_ ? *hotkeyBridge_ : HotkeyPreferencesBridge{};
@@ -467,9 +465,7 @@ void DesktopPetManager::openPreferencesDialog(QWidget* parent, int initialPage)
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     preferencesDialog_ = dialog;
     dialog->selectPage(initialPage);
-    dialog->show();
-    dialog->raise();
-    dialog->activateWindow();
+    presentDialogWindow(*dialog);
 }
 
 void DesktopPetManager::openReleasesPage() const

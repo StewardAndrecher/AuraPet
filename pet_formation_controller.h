@@ -6,8 +6,17 @@
 #include <QObject>
 #include <QPoint>
 #include <QPointF>
+#include <QRect>
+#include <QScreen>
 #include <QString>
 #include <QTimer>
+
+inline constexpr QRect kFallbackScreenGeometry{0, 0, 1440, 900};
+
+inline QRect availableGeometryOrFallback(const QScreen* screen)
+{
+    return screen ? screen->availableGeometry() : kFallbackScreenGeometry;
+}
 
 class DesktopPetManager;
 
