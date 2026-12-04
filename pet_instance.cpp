@@ -314,7 +314,12 @@ bool PetInstance::initialize(const QList<QRect>& occupiedRects, QString& error)
     syncChatFeedbackPreferences();
     chat_.setRole(roleId_, true, roleName_);
     voice_.setPackagedVoices(roleId_, share.voices, share.card.value(QStringLiteral("voice")).toObject());
-    extractPackagedVoiceRefsAsync(share.voices);
+    if (!share.voices.isEmpty()) {
+        const QJsonObject voicesCopy = share.voices;
+        QTimer::singleShot(1500, this, [this, voicesCopy] {
+            extractPackagedVoiceRefsAsync(voicesCopy);
+        });
+    }
 
     activityMeter_.setAsset(*asset);
     window_.setVisualSizeNormalization(manager_.normalizeVisualSize(), manager_.targetVisualSizePx());
