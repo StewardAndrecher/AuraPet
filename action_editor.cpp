@@ -1,5 +1,6 @@
 #include "action_editor.h"
 #include "background_task.h"
+#include "mac_companion_services.h"
 #include "role_actions.h"
 
 #ifdef Q_OS_MACOS
@@ -16,6 +17,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QTimer>
 #include <QVBoxLayout>
 
 bool editRoleActions(RoleLibrary& library, const QString& roleId, const QString& builtInAsset, QWidget* parent)
@@ -154,6 +156,7 @@ bool editRoleActions(RoleLibrary& library, const QString& roleId, const QString&
     });
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     refresh();
+    QTimer::singleShot(0, &dialog, [&dialog] { presentDialogWindow(dialog); });
     dialog.exec();
     preview->setMovie(nullptr);
     return idleChanged;

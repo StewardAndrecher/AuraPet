@@ -108,6 +108,32 @@ void preparePopupWindow(QWidget& popup, bool makeKey)
     popup.raise();
 }
 
+void presentDialogWindow(QWidget& dialog)
+{
+    if (dialog.isMinimized()) {
+        dialog.showNormal();
+    } else if (!dialog.isVisible()) {
+        dialog.show();
+    }
+    dialog.raise();
+    dialog.activateWindow();
+#ifdef Q_OS_WIN
+    if (QGuiApplication::platformName() == QLatin1String("windows")
+        && dialog.testAttribute(Qt::WA_WState_Created)) {
+        const WId wid = dialog.internalWinId();
+        HWND hwnd = wid ? reinterpret_cast<HWND>(wid) : nullptr;
+        if (hwnd && IsWindow(hwnd)) {
+            if (IsIconic(hwnd)) {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+#endif
+}
+
 ForegroundContext queryForegroundContext()
 {
     ForegroundContext ctx;

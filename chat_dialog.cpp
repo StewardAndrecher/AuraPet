@@ -1,6 +1,7 @@
 #include "chat_dialog.h"
 #include "chat_credentials.h"
 #include "chat_session.h"
+#include "mac_companion_services.h"
 #include "memory_dialog.h"
 #include "role_library.h"
 
@@ -239,8 +240,6 @@ void showRoleChatHistory(ChatSession& chat, RoleLibrary& library, QSettings& set
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 }

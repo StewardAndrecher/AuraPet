@@ -2,6 +2,7 @@
 #include "background_task.h"
 #include "chat_credentials.h"
 #include "chat_session.h"
+#include "mac_companion_services.h"
 #include "role_card_editor.h"
 #include "role_library.h"
 #include "role_package.h"
@@ -766,9 +767,7 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     Q_UNUSED(parent);
     static QPointer<QDialog> activeRoleCard;
     if (activeRoleCard) {
-        activeRoleCard->show();
-        activeRoleCard->raise();
-        activeRoleCard->activateWindow();
+        presentDialogWindow(*activeRoleCard);
         return;
     }
     SettingsStore storedSettings;
@@ -1374,8 +1373,6 @@ void showRoleCard(QWidget& parent, RoleLibrary& library, const QString& activeRo
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 }

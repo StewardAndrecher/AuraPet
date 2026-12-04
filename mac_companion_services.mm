@@ -1,11 +1,43 @@
 #include "mac_companion_services.h"
 
 #include <QGuiApplication>
+#include <QPointer>
+#include <QTimer>
 #include <QWidget>
 
 #import <AppKit/AppKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UserNotifications/UserNotifications.h>
+
+namespace {
+void activateApplicationForWindow()
+{
+    if ([NSApp isActive]) {
+        return;
+    }
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [[NSRunningApplication currentApplication]
+        activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+}
+
+NSWindow* nativeWindowForWidget(QWidget& widget)
+{
+    if (!widget.testAttribute(Qt::WA_WState_Created)) {
+        return nil;
+    }
+    const WId handle = widget.internalWinId();
+    if (!handle) {
+        return nil;
+    }
+    NSView* view = (__bridge NSView*)reinterpret_cast<void*>(handle);
+    return view ? [view window] : nil;
+}
+} // namespace
 
 LoginItemState loginItemState()
 {
@@ -57,31 +89,16 @@ void activateAppForPopup(QWidget& owner)
     if (QGuiApplication::platformName() != QLatin1String("cocoa")) {
         return;
     }
-    if (![NSApp isActive]) {
-        if (@available(macOS 14.0, *)) {
-            [NSApp activate];
-        }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [[NSRunningApplication currentApplication]
-            activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-    }
+    activateApplicationForWindow();
     owner.activateWindow();
 }
 
 void preparePopupWindow(QWidget& popup, bool makeKey)
 {
-    if (QGuiApplication::platformName() != QLatin1String("cocoa")
-        || !popup.testAttribute(Qt::WA_WState_Created)) {
+    if (QGuiApplication::platformName() != QLatin1String("cocoa")) {
         return;
     }
-    const WId handle = popup.internalWinId();
-    if (!handle) {
-        return;
-    }
-    NSView* view = (__bridge NSView*)reinterpret_cast<void*>(handle);
-    NSWindow* win = view ? [view window] : nil;
+    NSWindow* win = nativeWindowForWidget(popup);
     if (!win) {
         return;
     }
@@ -90,10 +107,49 @@ void preparePopupWindow(QWidget& popup, bool makeKey)
         [win setLevel:NSPopUpMenuWindowLevel];
     }
     if (makeKey) {
+        activateApplicationForWindow();
+        [win orderFrontRegardless];
         [win makeKeyAndOrderFront:nil];
         popup.activateWindow();
         popup.raise();
     }
+}
+
+void presentDialogWindow(QWidget& dialog)
+{
+    if (dialog.isMinimized()) {
+        dialog.showNormal();
+    } else if (!dialog.isVisible()) {
+        dialog.show();
+    }
+    if (QGuiApplication::platformName() != QLatin1String("cocoa")) {
+        dialog.raise();
+        dialog.activateWindow();
+        return;
+    }
+
+    auto bringFront = [guard = QPointer<QWidget>(&dialog)] {
+        if (!guard || !guard->isVisible()) {
+            return;
+        }
+        activateApplicationForWindow();
+        if (NSWindow* win = nativeWindowForWidget(*guard)) {
+            [win deminiaturize:nil];
+            [win orderFrontRegardless];
+            [win makeKeyAndOrderFront:nil];
+        }
+        guard->raise();
+        guard->activateWindow();
+    };
+
+    bringFront();
+    // Re-assert once after macOS cooperative activation and menu teardown settle.
+    QTimer::singleShot(0, &dialog, bringFront);
+    QTimer::singleShot(60, &dialog, [guard = QPointer<QWidget>(&dialog), bringFront] {
+        if (guard && guard->isVisible() && (!guard->isActiveWindow() || ![NSApp isActive])) {
+            bringFront();
+        }
+    });
 }
 
 ForegroundContext queryForegroundContext()

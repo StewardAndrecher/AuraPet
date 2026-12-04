@@ -421,18 +421,26 @@ void PetMenuController::setupGlobalMenu(QMenu& target, bool isTrayMenu)
 
     auto* assetsMenu = target.addMenu(menuGlyphIcon(MenuGlyph::ImportBackup), QStringLiteral("导入与备份"));
     connect(assetsMenu->addAction(QStringLiteral("导入图片或动图（智能抠图）…")),
-            &QAction::triggered, this, [this] { manager_.pickAndImportAsset(true); });
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.pickAndImportAsset(true); });
+            });
     connect(assetsMenu->addAction(QStringLiteral("原样导入并播放…")),
-            &QAction::triggered, this, [this] { manager_.pickAndImportAsset(false); });
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.pickAndImportAsset(false); });
+            });
     assetsMenu->addSeparator();
     connect(assetsMenu->addAction(QStringLiteral("备份本地角色库…")),
-            &QAction::triggered, this, [this] { manager_.backupLibrary(); });
+            &QAction::triggered, this, [this] {
+                QTimer::singleShot(0, &manager_, [this] { manager_.backupLibrary(); });
+            });
 
     connect(assetsMenu->addAction(QStringLiteral("本地语音服务（TTS）…")),
             &QAction::triggered, this, [this] {
-                if (!manager_.pets().empty()) {
-                    showVoiceService(manager_.pets().front()->window());
-                }
+                QTimer::singleShot(0, &manager_, [this] {
+                    if (!manager_.pets().empty()) {
+                        showVoiceService(manager_.pets().front()->window());
+                    }
+                });
             });
 
     auto* appSettingsAction = target.addAction(menuGlyphIcon(MenuGlyph::Settings), QStringLiteral("偏好设置…"));

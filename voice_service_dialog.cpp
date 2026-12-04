@@ -1,4 +1,5 @@
 #include "voice_service_dialog.h"
+#include "mac_companion_services.h"
 #include "settings_store.h"
 #include "speech_playback.h"
 #include "voice_backends.h"
@@ -143,9 +144,7 @@ void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& se
     static QHash<int, QPointer<QDialog>> activeDialogs;
     const int backendKey = static_cast<int>(backend);
     if (auto existing = activeDialogs.value(backendKey)) {
-        existing->show();
-        existing->raise();
-        existing->activateWindow();
+        presentDialogWindow(*existing);
         return;
     }
 
@@ -476,9 +475,7 @@ void showLocalTtsManager(SpeechBackendId backend, QWidget& parent, QSettings& se
     QEventLoop loop;
     QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &dialog, &QDialog::close);
-    dialog.show();
-    dialog.raise();
-    dialog.activateWindow();
+    presentDialogWindow(dialog);
     loop.exec();
 
     serverState.onLogChunk = nullptr;
